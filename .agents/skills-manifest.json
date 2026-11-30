@@ -1,0 +1,186 @@
+{
+  "schema_version": 1,
+  "installation": "copies",
+  "skills": [
+    {
+      "provider": "agent-kit",
+      "ref": "4d2b5d46cae48659322000958ee74dcb6bdeff3e",
+      "skill": "ask",
+      "destination": ".agents/skills/ask"
+    },
+    {
+      "provider": "agent-kit",
+      "ref": "4d2b5d46cae48659322000958ee74dcb6bdeff3e",
+      "skill": "code-review",
+      "destination": ".agents/skills/code-review"
+    },
+    {
+      "provider": "agent-kit",
+      "ref": "4d2b5d46cae48659322000958ee74dcb6bdeff3e",
+      "skill": "codebase-design",
+      "destination": ".agents/skills/codebase-design"
+    },
+    {
+      "provider": "agent-kit",
+      "ref": "4d2b5d46cae48659322000958ee74dcb6bdeff3e",
+      "skill": "create-verification-skill",
+      "destination": ".agents/skills/create-verification-skill"
+    },
+    {
+      "provider": "agent-kit",
+      "ref": "4d2b5d46cae48659322000958ee74dcb6bdeff3e",
+      "skill": "diagnosing-bugs",
+      "destination": ".agents/skills/diagnosing-bugs"
+    },
+    {
+      "provider": "agent-kit",
+      "ref": "4d2b5d46cae48659322000958ee74dcb6bdeff3e",
+      "skill": "domain-modeling",
+      "destination": ".agents/skills/domain-modeling"
+    },
+    {
+      "provider": "agent-kit",
+      "ref": "4d2b5d46cae48659322000958ee74dcb6bdeff3e",
+      "skill": "grill-me",
+      "destination": ".agents/skills/grill-me"
+    },
+    {
+      "provider": "agent-kit",
+      "ref": "4d2b5d46cae48659322000958ee74dcb6bdeff3e",
+      "skill": "grill-with-docs",
+      "destination": ".agents/skills/grill-with-docs"
+    },
+    {
+      "provider": "agent-kit",
+      "ref": "4d2b5d46cae48659322000958ee74dcb6bdeff3e",
+      "skill": "grilling",
+      "destination": ".agents/skills/grilling"
+    },
+    {
+      "provider": "agent-kit",
+      "ref": "4d2b5d46cae48659322000958ee74dcb6bdeff3e",
+      "skill": "handoff",
+      "destination": ".agents/skills/handoff"
+    },
+    {
+      "provider": "agent-kit",
+      "ref": "4d2b5d46cae48659322000958ee74dcb6bdeff3e",
+      "skill": "implement",
+      "destination": ".agents/skills/implement"
+    },
+    {
+      "provider": "agent-kit",
+      "ref": "4d2b5d46cae48659322000958ee74dcb6bdeff3e",
+      "skill": "implement-spec",
+      "destination": ".agents/skills/implement-spec"
+    },
+    {
+      "provider": "agent-kit",
+      "ref": "4d2b5d46cae48659322000958ee74dcb6bdeff3e",
+      "skill": "improve-codebase-architecture",
+      "destination": ".agents/skills/improve-codebase-architecture"
+    },
+    {
+      "provider": "agent-kit",
+      "ref": "4d2b5d46cae48659322000958ee74dcb6bdeff3e",
+      "skill": "owner-gate",
+      "destination": ".agents/skills/owner-gate"
+    },
+    {
+      "provider": "agent-kit",
+      "ref": "4d2b5d46cae48659322000958ee74dcb6bdeff3e",
+      "skill": "pr",
+      "destination": ".agents/skills/pr"
+    },
+    {
+      "provider": "agent-kit",
+      "ref": "4d2b5d46cae48659322000958ee74dcb6bdeff3e",
+      "skill": "prototype",
+      "destination": ".agents/skills/prototype"
+    },
+    {
+      "provider": "agent-kit",
+      "ref": "4d2b5d46cae48659322000958ee74dcb6bdeff3e",
+      "skill": "research",
+      "destination": ".agents/skills/research"
+    },
+    {
+      "provider": "agent-kit",
+      "ref": "4d2b5d46cae48659322000958ee74dcb6bdeff3e",
+      "skill": "retro",
+      "destination": ".agents/skills/retro"
+    },
+    {
+      "provider": "agent-kit",
+      "ref": "4d2b5d46cae48659322000958ee74dcb6bdeff3e",
+      "skill": "setup-project",
+      "destination": ".agents/skills/setup-project"
+    },
+    {
+      "provider": "agent-kit",
+      "ref": "4d2b5d46cae48659322000958ee74dcb6bdeff3e",
+      "skill": "deliver",
+      "destination": ".agents/skills/deliver"
+    },
+    {
+      "provider": "agent-kit",
+      "ref": "4d2b5d46cae48659322000958ee74dcb6bdeff3e",
+      "skill": "tdd",
+      "destination": ".agents/skills/tdd"
+    },
+    {
+      "provider": "agent-kit",
+      "ref": "4d2b5d46cae48659322000958ee74dcb6bdeff3e",
+      "skill": "teach",
+      "destination": ".agents/skills/teach"
+    },
+    {
+      "provider": "agent-kit",
+      "ref": "4d2b5d46cae48659322000958ee74dcb6bdeff3e",
+      "skill": "to-questionnaire",
+      "destination": ".agents/skills/to-questionnaire"
+    },
+    {
+      "provider": "agent-kit",
+      "ref": "4d2b5d46cae48659322000958ee74dcb6bdeff3e",
+      "skill": "to-spec",
+      "destination": ".agents/skills/to-spec"
+    },
+    {
+      "provider": "agent-kit",
+      "ref": "4d2b5d46cae48659322000958ee74dcb6bdeff3e",
+      "skill": "to-tickets",
+      "destination": ".agents/skills/to-tickets"
+    },
+    {
+      "provider": "agent-kit",
+      "ref": "4d2b5d46cae48659322000958ee74dcb6bdeff3e",
+      "skill": "triage",
+      "destination": ".agents/skills/triage"
+    },
+    {
+      "provider": "agent-kit",
+      "ref": "4d2b5d46cae48659322000958ee74dcb6bdeff3e",
+      "skill": "wait-what",
+      "destination": ".agents/skills/wait-what"
+    },
+    {
+      "provider": "agent-kit",
+      "ref": "4d2b5d46cae48659322000958ee74dcb6bdeff3e",
+      "skill": "wayfinder",
+      "destination": ".agents/skills/wayfinder"
+    },
+    {
+      "provider": "agent-kit",
+      "ref": "4d2b5d46cae48659322000958ee74dcb6bdeff3e",
+      "skill": "wizard",
+      "destination": ".agents/skills/wizard"
+    },
+    {
+      "provider": "agent-kit",
+      "ref": "4d2b5d46cae48659322000958ee74dcb6bdeff3e",
+      "skill": "writing-for-agents",
+      "destination": ".agents/skills/writing-for-agents"
+    }
+  ]
+}

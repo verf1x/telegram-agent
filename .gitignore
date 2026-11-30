@@ -14,4 +14,5 @@ coverage/
 __pycache__/
 *.py[cod]
 .cache/
+.evidence/
 *.log
