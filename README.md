@@ -33,7 +33,7 @@ sudo apt-get update
 sudo apt-get install bubblewrap libseccomp2 util-linux python3 python3-venv
 npm ci
 python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m pip install -r requirements-compute.txt
 codex --version
 codex login
 ```

@@ -1,14 +1,14 @@
 # Трекер задач: GitHub Issues
 
-Задачи и спецификации проекта хранятся в GitHub Issues репозитория `verf1x/verfix-telegram-agent`. Для всех операций используй CLI `gh` из корня репозитория.
+Задачи и спецификации проекта хранятся в GitHub Issues репозитория `verf1x/telegram-agent`. Для всех операций используй CLI `gh` из корня репозитория.
 
 ## Основные операции
 
-- Создать задачу: `gh issue create --repo verf1x/verfix-telegram-agent --title "..." --body "..."`.
-- Прочитать задачу: `gh issue view <номер> --repo verf1x/verfix-telegram-agent`.
-- Список открытых задач: `gh issue list --repo verf1x/verfix-telegram-agent --state open`.
-- Добавить или убрать метку: `gh issue edit <номер> --repo verf1x/verfix-telegram-agent --add-label "..."` / `--remove-label "..."`.
-- Закрыть задачу: сначала добавь комментарий с результатом, затем выполни `gh issue close <номер> --repo verf1x/verfix-telegram-agent`.
+- Создать задачу: `gh issue create --repo verf1x/telegram-agent --title "..." --body "..."`.
+- Прочитать задачу: `gh issue view <номер> --repo verf1x/telegram-agent`.
+- Список открытых задач: `gh issue list --repo verf1x/telegram-agent --state open`.
+- Добавить или убрать метку: `gh issue edit <номер> --repo verf1x/telegram-agent --add-label "..."` / `--remove-label "..."`.
+- После подтверждённого слияния проверь статус задачи. Если GitHub закрыл её по `Closes #<номер>`, результат остаётся в PR. Если задачу нужно закрыть вручную, добавь комментарий с результатом и выполни `gh issue close <номер> --repo verf1x/telegram-agent`.
 
 Перед первой записью в GitHub в сессии проверь целевой репозиторий командой `gh repo view --json nameWithOwner`.
 
@@ -18,11 +18,11 @@
 
 ## Pull requests
 
-**PR как очередь запросов: нет.** Внешние PR не проходят через triage как задачи.
+Для triage используй GitHub Issues. PR проверяй по явному запросу через `code-review`.
 
 ## Когда навык просит опубликовать
 
-Создай GitHub Issue в `verf1x/verfix-telegram-agent`. Перед чтением задачи используй `gh issue view`.
+Создай GitHub Issue в `verf1x/telegram-agent`. Перед чтением задачи используй `gh issue view`.
 
 ## Wayfinder
 
