@@ -1,9 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { backup, DatabaseSync } from 'node:sqlite';
-import { linkSync, unlinkSync, mkdtempSync, rmSync, readFileSync, writeFileSync, readdirSync, statSync, existsSync, symlinkSync, cpSync } from 'node:fs';
+import { chmodSync, mkdirSync, linkSync, unlinkSync, mkdtempSync, rmSync, readFileSync, writeFileSync, readdirSync, statSync, existsSync, symlinkSync, cpSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { DirectoryPayloads } from '../../src/files/payloads.ts';
 import { openLocalStore, SqliteStore } from '../../src/store.ts';
 
 const address = {userId: 2, topicId: 10};
@@ -91,12 +92,13 @@ test('Docker reopens the draft, mounts only selected originals read-only and ref
   const one = open();
   try {
     const path = one.materials[0]!.path!;
-    const result = await one.run(`test ! -e /materials/${b.id}.txt && cat ${path} > draft && ! echo bad > ${path}`,signal);
+    assert.equal(path,'/work/materials/'+a.id+'.txt');
+    const result = await one.run(`test ! -e /work/materials/${b.id}.txt && cat ${path} > draft && ! echo bad > ${path}`,signal);
     assert.equal(result.code,0,result.output);
   } finally { await one.close(); }
   const two = open();
   try {
-    const result = await two.run('cat draft && ln -s /materials link',signal);
+    const result = await two.run('cat draft && ln -s /work/materials link',signal);
     assert.equal(result.output,'source');
     await assert.rejects(two.export('/work/link/'+a.id+'.txt','secret','text/plain',signal));
     assert.equal(Buffer.from(store.readFile(address,a.id)).toString(),'source');
@@ -123,6 +125,9 @@ test('foreign links cannot substitute for an original or the work directory', t 
     unlinkSync(original);
   }
   const {work} = store.workspace(address,'task',[])!;
+  rmSync(join(work,'materials'),{recursive:true});
+  symlinkSync(root,join(work,'materials'));
+  assert.throws(() => store.workspace(address,'task',[]));
   rmSync(work,{recursive:true});
   symlinkSync(root,work);
   assert.throws(() => store.workspace(address,'task',[]));
@@ -166,4 +171,53 @@ test('interrupted migration retains prepared-only records and legacy topic owner
   assert.equal(readFileSync(join(mounts.originals,a.id+'.txt'),'utf8'),'one');
   assert.equal(readFileSync(join(mounts.originals,b.id+'.txt'),'utf8'),'two');
   assert.deepEqual(JSON.parse(Buffer.from(store.readFile(address,id)).toString()),attachment);
+});
+
+test('reset removes read-only subdirectories without changing permissions outside work', t => {
+  const root = mkdtempSync(join(tmpdir(), 'dialogue-'));
+  const path = join(root,'db');
+  const store = openLocalStore(path);
+  store.put(state);
+  const {work} = store.workspace(address,'task',[])!;
+  const locked = join(work,'locked');
+  const outside = join(root,'outside');
+  t.after(() => {
+    if (existsSync(locked)) chmodSync(locked,0o700);
+    rmSync(root,{recursive:true,force:true});
+  });
+  mkdirSync(locked);
+  mkdirSync(outside,{mode:0o500});
+  symlinkSync(outside,join(locked,'link'));
+  writeFileSync(join(locked,'file'),'data');
+  chmodSync(locked,0);
+  try { store.deleteFiles(address); } finally { store.close(); }
+  assert.equal(existsSync(work),false);
+  assert.equal(statSync(outside).mode & 0o777,0o500);
+  openLocalStore(path).close();
+});
+
+test('restart retries interrupted deletion without removing a replacement workspace', t => {
+  const root = mkdtempSync(join(tmpdir(), 'dialogue-'));
+  t.after(() => rmSync(root, {recursive:true, force:true}));
+  const path = join(root,'db');
+  const payloads = new DirectoryPayloads(path+'.files');
+  const store = new SqliteStore(path,{payloads});
+  store.put(state);
+  const a = store.saveFile(address,file('secret'));
+  const old = store.workspace(address,'task',[a])!;
+  writeFileSync(join(old.work,'draft'),'old');
+  const fault = t.mock.method(payloads,'remove',() => { throw new Error('interrupted'); });
+  assert.throws(() => store.remove(address),/interrupted/);
+  fault.mock.restore();
+  store.put({...state,request:{...state.request,id:'replacement'}});
+  const fresh = store.workspace(address,'replacement',[])!;
+  writeFileSync(join(fresh.work,'draft'),'new');
+  store.close();
+  const next = openLocalStore(path);
+  t.after(() => next.close());
+  assert.equal(existsSync(old.work),false);
+  assert.equal(existsSync(old.originals),false);
+  assert.throws(() => next.readFile(address,a.id));
+  const resumed = next.workspace(address,'replacement',[])!;
+  assert.equal(readFileSync(join(resumed.work,'draft'),'utf8'),'new');
 });

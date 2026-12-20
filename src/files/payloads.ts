@@ -1,6 +1,6 @@
 import {
   chmodSync, closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync,
-  readdirSync, linkSync, rmSync, unlinkSync, writeFileSync,
+  readdirSync, linkSync, rmSync, rmdirSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import type { Stats } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -23,6 +23,22 @@ function syncDirectory(path: string): void {
   const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   try { fsyncSync(fd); }
   finally { closeSync(fd); }
+}
+
+export const workPrefix = ".work-";
+
+// Linux O_PATH lets us reopen even a mode-000 directory. Pin each directory
+// before chmod so a link in untrusted work can never redirect it to the host.
+function restoreAccess(path: string | Buffer): void {
+  const O_PATH = 0o10000000;
+  const fd = openSync(path, O_PATH | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try {
+    const pinned = "/proc/self/fd/" + fd;
+    chmodSync(pinned, 0o700);
+    for (const child of readdirSync(pinned, {withFileTypes:true, encoding:"buffer"})) {
+      if (child.isDirectory()) restoreAccess(Buffer.concat([Buffer.from(pinned + "/"), child.name]));
+    }
+  } finally { closeSync(fd); }
 }
 
 export function materialName(file: {id: string; name: string}): string {
@@ -59,33 +75,48 @@ export class DirectoryPayloads {
   }
 
   createWork(id: string): void {
-    mkdirSync(this.folder(".work-", id), { mode: 0o700 });
+    mkdirSync(this.folder(workPrefix, id), { mode: 0o700 });
     syncDirectory(this.directory);
   }
 
-  recoverWork(active: Set<string>): void {
+  recoverWork(active: Set<string>, pending: Set<string>): void {
     this.links.clear();
     // Views contain only derived links. A backup may have expanded them to copies.
     for (const entry of readdirSync(this.directory)) {
       if (entry.startsWith(".view-") && fileKey.test(entry.slice(6)))
         rmSync(join(this.directory, entry), {recursive:true, force:true});
-      if (entry.startsWith(".work-") && fileKey.test(entry.slice(6)) && !active.has(entry.slice(6)))
-        this.removeWork(entry.slice(6));
+      // Only a crash before INSERT leaves an unregistered empty directory.
+      // Queued removals have their own retry path and must not block startup.
+      const id = entry.slice(workPrefix.length);
+      if (entry.startsWith(workPrefix) && fileKey.test(id) && !active.has(id) && !pending.has(entry)) {
+        try { rmdirSync(join(this.directory, entry)); }
+        catch { console.error("Не удалось удалить пустую рабочую папку. Проверьте комплект хранилища."); }
+      }
     }
     for (const id of active) {
-      if (!lstatSync(this.folder(".work-", id)).isDirectory()) throw new MaterialStorageError();
+      if (!lstatSync(this.folder(workPrefix, id)).isDirectory()) throw new MaterialStorageError();
     }
   }
 
   removeWork(id: string): void {
-    for (const prefix of [".view-", ".work-"])
-      rmSync(this.folder(prefix, id), {recursive:true, force:true});
+    rmSync(this.folder(".view-", id), {recursive:true, force:true});
+    const work = this.folder(workPrefix, id);
+    try { rmSync(work, {recursive:true, force:true}); }
+    catch (error) {
+      if (!hasCode(error, "EACCES")) throw error;
+      restoreAccess(work);
+      rmSync(work, {recursive:true, force:true});
+    }
     syncDirectory(this.directory);
   }
 
   workspace(id: string, files: Array<{id:string; name:string; file_key:string; size:number}>) {
-    const work = this.folder(".work-", id);
+    const work = this.folder(workPrefix, id);
     if (!lstatSync(work).isDirectory()) throw new MaterialStorageError();
+    const target = join(work, "materials");
+    const mount = lstatSync(target, {throwIfNoEntry:false});
+    if (mount && !mount.isDirectory()) throw new MaterialStorageError();
+    if (!mount) mkdirSync(target, {mode:0o700});
     const originals = this.folder(".view-", id);
     rmSync(originals, {recursive:true, force:true});
     mkdirSync(originals, {mode:0o700});
@@ -148,8 +179,8 @@ export class DirectoryPayloads {
   remove(keys: string[]): void {
     if (!keys.length) return;
     for (const key of keys) {
-      if (key.startsWith(".work-")) {
-        this.removeWork(key.slice(6));
+      if (key.startsWith(workPrefix)) {
+        this.removeWork(key.slice(workPrefix.length));
         continue;
       }
       this.links.delete(key);

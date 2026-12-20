@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { StatementSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import { DirectoryPayloads, isUnavailablePayload, MaterialStorageError } from "./files/payloads.ts";
+import { DirectoryPayloads, isUnavailablePayload, MaterialStorageError, workPrefix } from "./files/payloads.ts";
 import type { ArchivedMaterial } from "./dialogue-context.ts";
 import type {
   AttachmentRef,
@@ -278,7 +278,7 @@ export class SqliteStore {
       user_id INTEGER NOT NULL, topic_id INTEGER NOT NULL, id TEXT UNIQUE NOT NULL, PRIMARY KEY(user_id,topic_id))`);
     const active = this.fileKeys("SELECT id AS file_key FROM workspaces");
     payloads.bind(id, referenced.size > 0 || pending.size > 0 || active.size > 0);
-    if (payloads instanceof DirectoryPayloads) payloads.recoverWork(active);
+    if (payloads instanceof DirectoryPayloads) payloads.recoverWork(active, pending);
     payloads.recover(referenced, pending);
     if (pending.size) {
       const queued = this.db.prepare("SELECT DISTINCT user_id,topic_id FROM payload_deletions").all() as DialogueRow[];
@@ -681,7 +681,7 @@ export class SqliteStore {
         WHERE user_id=? AND topic_id=? AND file_key IS NOT NULL
         ON CONFLICT DO NOTHING`).run(userId, topicId);
       this.db.prepare(`INSERT INTO payload_deletions(user_id,topic_id,file_key)
-        SELECT user_id,topic_id,'.work-' || id FROM workspaces WHERE user_id=? AND topic_id=?`).run(userId, topicId);
+        SELECT user_id,topic_id,? || id FROM workspaces WHERE user_id=? AND topic_id=?`).run(workPrefix, userId, topicId);
       this.db.prepare("DELETE FROM workspaces WHERE user_id=? AND topic_id=?").run(userId, topicId);
       this.deleteFileRows(address);
     });

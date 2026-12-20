@@ -456,7 +456,7 @@ test('resume refreshes model-visible document instructions and current materials
   assert.match(report.modelInstructions,/export_files/);
   assert.match(report.modelInstructions,/Existing threads may expose only isolated_compute/);
   assert.match(report.modelInstructions,/saved\.pdf/);
-  assert.match(report.modelInstructions,/\/materials\/11111111-1111-4111-8111-111111111111\.pdf/);
+  assert.match(report.modelInstructions,/\/work\/materials\/11111111-1111-4111-8111-111111111111\.pdf/);
  }finally{await engine.close();await rm(runtimeDir,{recursive:true,force:true});}
 });
 

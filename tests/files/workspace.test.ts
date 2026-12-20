@@ -23,7 +23,7 @@ test('uploaded source material is readable in production umask and isolated from
  const id='11111111-1111-4111-8111-111111111111';
  const root=mkdtempSync(join(tmpdir(),'mounts-'));
  const work=join(root,'work'), originals=join(root,'originals');
- mkdirSync(work);mkdirSync(originals);writeFileSync(join(originals,id+'.txt'),'source');
+ mkdirSync(work);mkdirSync(join(work,'materials'));mkdirSync(originals);writeFileSync(join(originals,id+'.txt'),'source');
  const one=new IsolatedWorkspace([{id,name:'source.txt',mime:'text/plain',size:6}],()=>({work,originals}));
  const two=new IsolatedWorkspace([]);
  try {

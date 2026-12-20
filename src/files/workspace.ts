@@ -42,7 +42,7 @@ export class IsolatedWorkspace {
   readonly materials:Array<DialogueFile & {path?:string}>;
   private readonly mounts:ModelRequest['workspace'];
   constructor(files:DialogueFile[],mounts?:ModelRequest['workspace']) {
-    this.materials=files.map(file=>file.prepared?file:{...file,path:'/materials/'+materialName(file)});
+    this.materials=files.map(file=>file.prepared?file:{...file,path:'/work/materials/'+materialName(file)});
     this.mounts=mounts;
   }
   private async docker(args:string[],signal:AbortSignal|undefined,maxBytes=131072,input?:Uint8Array):Promise<{code:number;bytes:Buffer}> {
@@ -70,7 +70,7 @@ export class IsolatedWorkspace {
     const storage = directories ? [
       '--user', uid+':'+gid,
       '--mount', `type=bind,src=${directories.work},dst=/work`,
-      '--mount', `type=bind,src=${directories.originals},dst=/materials,readonly`,
+      '--mount', `type=bind,src=${directories.originals},dst=/work/materials,readonly`,
     ] : ['--user','65534:65534','--tmpfs','/work:rw,nosuid,nodev,size=640m,mode=1777'];
     // AF_UNIX paths are limited to 107 bytes, independent of runtime path.
     // Only the socket lives here; document bytes stay under the dialogue root.
