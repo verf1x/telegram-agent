@@ -37,12 +37,18 @@ export class IsolatedWorkspace {
   private readonly name='verfix-files-'+randomUUID();
   private socketDirectory?:string;
   private listeners:Array<()=>Promise<void>>=[];
-  async listen(){
+  private opening:Promise<void>|undefined;
+  listen(){
+    if(this.closed)throw new Error('Workspace closed');
+    return this.opening=this.openListeners();
+  }
+  private async openListeners(){
     const dir=this.socketDirectory!;
     this.listeners.push(await startEgress(join(dir,'egress.sock')));
-    if(this.native)this.listeners.push(await startPublicTcp(join(dir,'public.sock')));
+    if(this.native && process.env.VERFIX_TEST_PUBLIC==='1')this.listeners.push(await startPublicTcp(join(dir,'public.sock')));
   }
   async disconnect(){
+    await this.opening?.catch(()=>{});
     await Promise.all(this.listeners.splice(0).map(close=>close()));
   }
   private ready?:Promise<void>;
@@ -109,7 +115,12 @@ export class IsolatedWorkspace {
     if(!this.baseline)throw new ResponseFileError(unavailable);
   }
   async clean(){
-    return !this.closed && !!this.baseline && await this.processes().catch(()=>'')===this.baseline;
+    if(this.closed || !this.baseline)return false;
+    try {
+      if(await this.processes()!==this.baseline)return false;
+      const residue=await this.docker(['exec',this.name,'/usr/bin/find','/tmp','/dev/shm','-mindepth','1','-print','-quit'],undefined);
+      return residue.code===0 && residue.bytes.length===0;
+    } catch {return false;}
   }
   async run(command:string,signal:AbortSignal):Promise<{code:number;output:string}> {
     if(typeof command!=='string'||Buffer.byteLength(command)>65536)throw new ResponseFileError('Команда слишком большая.');

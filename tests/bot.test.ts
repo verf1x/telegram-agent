@@ -2849,3 +2849,14 @@ test("a restarted bot clears work on /new and confirmed /delete only", async t =
   assert.equal(existsSync(paths[3]!), false);
   assert.equal(readFileSync(join(paths[1]!, "draft"), "utf8"), "other");
 });
+
+test("access reload restricts idle environments even without a pending request", async t => {
+  const f = fixture(t);
+  const changes: number[][] = [];
+  f.engine.restrict = async allowed => { changes.push([...allowed]); };
+  await f.bot.handleUpdate(f.update(2, "question"));
+  await f.bot.drain();
+  f.writeConfig(f.configText("3"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(changes.at(-1), [1, 3]);
+});

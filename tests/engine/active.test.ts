@@ -1,12 +1,11 @@
 import {execFileSync} from 'node:child_process';
 import {setTimeout as delay} from 'node:timers/promises';
-import {existsSync} from 'node:fs';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
 import {randomUUID} from 'node:crypto';
 import {join,resolve} from 'node:path';
-import {mkdtempSync,mkdirSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
+import {existsSync,mkdtempSync,mkdirSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {CodexEngine} from '../../src/codex/engine.ts';
 
 const binary=process.env.VERFIX_TEST_EXEC;
@@ -78,7 +77,7 @@ exec "${binary}" "$@" -c 'model_provider="fixture"' -c 'model_providers.fixture=
     assert.match(cid,/^[a-f0-9]{12}$/);
     const top=execFileSync('docker',['top',cid,'-eo','pid,comm'],{encoding:'utf8'});
     assert.deepEqual(top.trim().split('\n').slice(1).map(row=>row.trim().split(/\s+/)[1]),['docker-init','codex']);
-    if(process.env.VERFIX_TEST_PUBLIC){
+    if(process.env.VERFIX_TEST_PUBLIC==='1'){
       pending='';output='';
       extra=`python -I -c 'import socket
 s=socket.create_connection(("127.0.0.1",1080),5)
@@ -86,6 +85,11 @@ s.sendall(bytes([5,1,0,5,1,0,3,10])+b"github.com"+bytes([0,22]))
 f=s.makefile("rb")
 assert f.read(12)==bytes([5,0,5,0,0,1,0,0,0,0,0,0])
 assert f.readline().startswith(b"SSH-")';`;
+      await resume();
+      assert.match(output,/PASS/);
+    }
+    else {
+      pending='';output='';extra='test ! -S /run/verfix/public.sock;';
       await resume();
       assert.match(output,/PASS/);
     }

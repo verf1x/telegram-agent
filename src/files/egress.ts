@@ -1,5 +1,5 @@
 import {createServer, request as httpRequest} from 'node:http';
-import {BlockList,createServer as createTcpServer,connect, isIP, type Socket} from 'node:net';
+import {type Server,BlockList,createServer as createTcpServer,connect, isIP, type Socket} from 'node:net';
 import {lookup} from 'node:dns/promises';
 import {networkInterfaces} from 'node:os';
 import {chmod} from 'node:fs/promises';
@@ -61,9 +61,17 @@ export async function startEgress(socketPath:string):Promise<()=>Promise<void>> 
       upstream.on('connect',()=>{client.write('HTTP/1.1 200 Connection Established\r\n\r\n');if(head.length)upstream.write(head);client.pipe(upstream);upstream.pipe(client);});
     })().catch(()=>client.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'));
   });
-  await new Promise<void>((accept,reject)=>{server.once('error',reject);server.listen(socketPath,()=>accept());});
-  await chmod(socketPath,0o666);
-  return async()=>{for(const socket of sockets)socket.destroy();await new Promise<void>(accept=>server.close(()=>accept()));};
+  return listen(server,socketPath,sockets);
+}
+
+async function listen(server:Server,path:string,sockets:Set<Socket>){
+  await new Promise<void>((ok,fail)=>{server.once('error',fail);server.listen(path,ok);});
+  const close=async()=>{
+    for(const socket of sockets)socket.destroy();
+    await new Promise<void>(ok=>server.close(()=>ok()));
+  };
+  try {await chmod(path,0o666);return close;}
+  catch(error){await close();throw error;}
 }
 
 // SOCKS5 CONNECT only. No UDP, BIND, client-selected resolver or direct route.
@@ -116,10 +124,5 @@ export async function startPublicTcp(path:string){
     client.on('data',read);
   });
   server.maxConnections=32;
-  await new Promise<void>((ok,fail)=>{server.once('error',fail);server.listen(path,ok);});
-  await chmod(path,0o666);
-  return async()=>{
-    for(const socket of sockets)socket.destroy();
-    await new Promise<void>(ok=>server.close(()=>ok()));
-  };
+  return listen(server,path,sockets);
 }

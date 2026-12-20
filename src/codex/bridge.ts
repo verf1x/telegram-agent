@@ -7,10 +7,12 @@ import type {Rpc} from './rpc.ts';
 // The two listeners live only as long as this turn's WebSocket.
 const relayScript=`
 socat TCP-LISTEN:3128,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/run/verfix/egress.sock &
-http=$!
-socat TCP-LISTEN:1080,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/run/verfix/public.sock &
-tcp=$!
-trap 'kill "$http" "$tcp"; wait' EXIT
+listeners=$!
+if test -S /run/verfix/public.sock; then
+  socat TCP-LISTEN:1080,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/run/verfix/public.sock &
+  listeners="$listeners $!"
+fi
+trap 'kill $listeners; wait' EXIT
 socat - TCP:127.0.0.1:8888
 `;
 
