@@ -85,7 +85,6 @@ function fixture(t: any, openStore = (path: string) => new SqliteStore(path)) {
     answerCallback: async () => {},
   };
   const engine: ModelEngine = {
-    summarize: async ({summary, text}) => summary ?? text.slice(0, 1000),
     generateTopicTitle: async () => undefined,
     run: async (r) => {
       requests.push(r);
@@ -482,7 +481,7 @@ test("an approved user receives a safe image generation limit error and can expl
   await f.bot.handleUpdate(f.update(2, "Попробуем ещё раз"));
   await f.bot.drain();
   assert.equal(f.sent.at(-1)!.text, "answer Попробуем ещё раз");
-  assert.equal(f.requests.at(-1).threadId, undefined);
+  assert.equal(f.requests.at(-1).threadId, "thread-2");
   assert.deepEqual(f.requests.at(-1).history, [
     { role: "user", text: "previous request" },
     { role: "assistant", text: "answer previous request" },
@@ -718,7 +717,7 @@ test("restart never repeats an interrupted turn and rebuilds only committed dial
   await f.bot.handleUpdate(f.update(2, "next"));
   await f.bot.drain();
   const next = f.requests.at(-1);
-  assert.equal(next.threadId, undefined);
+  assert.equal(next.threadId, "thread-2");
   assert.deepEqual(next.history, [
     { role: "user", text: "committed" },
     { role: "assistant", text: "answer committed" },
@@ -1080,95 +1079,32 @@ test("an oversized download leaves the next text as a standalone task in the sam
   assert.deepEqual(downloads, ["large.txt"]);
 });
 
-test("text summaries survive a failed update, multiple compactions, restart and confirmed deletion", async (t) => {
+test("long history stays on the native thread across restart and context errors", async t => {
   const f = fixture(t);
-  const address = {userId: 2, topicId: 10};
-  const original = "Use Samara time in the final report";
-  const clarification = "Record the date as 17 November";
-  const summaries: Array<string | undefined> = [];
-  f.engine.summarize = async ({summary, text}) => {
-    summaries.push(summary);
-    assert.ok(text.length <= 12_000);
-    return summary ?? original;
-  };
-  for (const text of [original, "Two", "Three", "Four", "Five", "Six"]) {
-    await f.bot.handleUpdate(f.update(2, text));
-    await f.bot.drain();
-  }
-  const completed = f.store.get(address);
-  const summarize = f.engine.summarize;
-  f.engine.summarize = async () => { throw new Error("interrupted compaction"); };
-  await f.bot.handleUpdate(f.update(2, "Try to update"));
-  await f.bot.drain();
-  assert.match(f.sent.at(-1)!.text, /Не удалось обновить сводку/);
-  assert.deepEqual(f.store.get(address).history, completed.history);
-  assert.equal(f.store.get(address).threadId, completed.threadId);
-
-  f.engine.summarize = summarize;
-  for (const text of ["Seven", "Eight", "Nine", "Ten", "Eleven", clarification]) {
-    await f.bot.handleUpdate(f.update(2, text));
-    await f.bot.drain();
-  }
-  assert.ok(summaries.includes(original));
-  assert.ok(f.store.get(address).history.length <= 14);
+  const address = {userId:2, topicId:10};
+  const history = Array.from({length:16}, (_,i) => ({
+    role: i%2 ? "assistant" as const : "user" as const, text:String(i).repeat(5000),
+  }));
+  f.store.put({...address, threadId:"existing", history, contextPressure:true});
   await f.reopen();
-  const run = f.engine.run;
-  f.engine.run = async () => { throw new Error("interrupted turn"); };
-  await f.bot.handleUpdate(f.update(2, "Interrupt native thread"));
-  await f.bot.drain();
-  f.engine.run = run;
-  await f.bot.handleUpdate(f.update(2, "What were the instructions?"));
-  await f.bot.drain();
-  const request = f.requests.at(-1);
-  assert.equal(request.threadId, undefined);
-  assert.equal(request.summary, original);
-  assert.ok(request.history.some((message: any) => message.text === clarification));
-
-  await f.bot.handleUpdate(f.update(2, "/delete"));
-  await f.bot.drain();
-  const confirmation = f.sent.at(-1)!.options.reply_markup.inline_keyboard[0][0].callback_data;
-  const callback = f.update(2, "");
-  await f.bot.handleUpdate({update_id: callback.update_id, callback_query: {
-    id: "confirm-summary-delete", from: {id: 2}, message: callback.message!, data: confirmation,
-  }});
-  await f.bot.drain();
-  assert.equal(f.store.get(address).summary, undefined);
-  assert.deepEqual(f.store.get(address).history, []);
-});
-
-test("a context-window error on a resumed turn retries the same task with a compacted thread", async (t) => {
-  const f = fixture(t);
-  const address = {userId: 2, topicId: 10};
-  await f.bot.handleUpdate(f.update(2, "Use Samara time"));
-  await f.bot.drain();
-  const firstThread = f.store.get(address).threadId;
-  const retired: string[] = [];
+  const retired:string[]=[];
   f.engine.deleteThread = async id => { retired.push(id); };
-  f.engine.summarize = async ({text}) => {
-    assert.match(text, /Use Samara time/);
-    return "Use Samara time";
-  };
-  const run = f.engine.run;
-  let attempts = 0;
+  const attempts:string[]=[];
   f.engine.run = async request => {
-    if (++attempts === 1) {
-      assert.equal(request.threadId, firstThread);
-      await request.onThread(firstThread!);
-      throw new ModelContextError();
-    }
-    assert.equal(request.threadId, undefined);
-    assert.deepEqual(request.history, []);
-    assert.equal(request.summary, "Use Samara time");
-    return run(request);
+    attempts.push(request.threadId!);
+    await request.onThread(request.threadId!);
+    throw new ModelContextError();
   };
-  await f.bot.handleUpdate(f.update(2, "What time zone?"));
+  await f.bot.handleUpdate(f.update(2,"continue"));
   await f.bot.drain();
-  assert.equal(attempts, 2);
-  assert.deepEqual(retired, [firstThread]);
-  assert.equal(f.sent.at(-1)!.text, "answer What time zone?");
+  assert.deepEqual(attempts,["existing"]);
+  assert.match(f.sent.at(-1)!.text,/окно контекста/);
+  assert.deepEqual(retired,[]);
+  assert.equal(f.store.get(address).threadId,"existing");
+  assert.deepEqual(f.store.get(address).history,history);
 });
 
-test("compacting an existing topic keeps prepared scans and retries an already saved upload", async (t) => {
+test("resuming an existing topic keeps prepared scans and retries an already saved upload", async (t) => {
   const f = fixture(t);
   const address = {userId: 2, topicId: 10};
   const pending = f.store.saveFile(address, {name: "pending.pdf", mime: "application/pdf", bytes: Buffer.from("already uploaded")});
@@ -1189,24 +1125,14 @@ test("compacting an existing topic keeps prepared scans and retries an already s
   ]});
   const retired: string[] = [];
   f.engine.deleteThread = async id => { retired.push(id); };
-  f.engine.summarize = async ({text}) => {
-    assert.match(text, /legacy-scan\.pdf/);
-    return "Refer to legacy-scan.pdf for the old total.";
-  };
   await f.bot.handleUpdate(f.update(2, "Compare to the old scan"));
   await f.bot.drain();
   const request = f.requests[0];
-  assert.equal(request.threadId, undefined);
+  assert.equal(request.threadId, "old-native");
   assert.equal(downloads, 0);
   assert.equal(request.attachments[0].originalFileId, pending.id);
-  assert.deepEqual(retired, ["old-native"]);
-  assert.match(request.summary, /legacy-scan\.pdf/);
-  const saved = request.files.find((file: any) => file.name === attachment.name);
-  assert.equal(saved.prepared, true);
-  assert.deepEqual(JSON.parse(Buffer.from(request.readFile(saved.id)).toString()), attachment);
-  assert.deepEqual(f.store.listFiles({userId: 2, topicId: 11}), []);
-  assert.throws(() => f.store.readFile({userId: 2, topicId: 11}, saved.id), /недоступен/);
-  assert.throws(() => f.store.readFile({userId: 1, topicId: 10}, saved.id), /недоступен/);
+  assert.deepEqual(retired, []);
+  assert.deepEqual(f.store.get(address).history[0]?.attachments,[attachment]);
 });
 
 test("revocation during download cancels the batch before the next file and pending refs remain isolated", async (t) => {
@@ -1259,7 +1185,7 @@ test("restart before album dispatch keeps files but requires the text task again
   assert.deepEqual(f.requests[0].attachments.map((a: any) => a.name), ["first.txt", "second.txt"]);
 });
 
-test("committed originals and text survive restart and a failed follow-up rebuilds the same material context", async (t) => {
+test("committed originals and text survive restart and a failed follow-up preserves the same material context", async (t) => {
   const f = fixture(t);
   f.telegram.downloadFile = async () => new Uint8Array(4);
   await f.bot.handleUpdate(fileUpdate(f.update(2, ""), "scan.pdf", "Read"));
@@ -1273,7 +1199,7 @@ test("committed originals and text survive restart and a failed follow-up rebuil
   f.engine.run = original;
   await f.bot.handleUpdate(f.update(2, "What is the total?"));
   await f.bot.drain();
-  assert.equal(f.requests.at(-1).threadId, undefined);
+  assert.equal(f.requests.at(-1).threadId, "thread-2");
   assert.deepEqual(f.requests.at(-1).history, [
     { role: "user", text: "Read", attachments: f.requests[0].attachments, materials: [
       {id: f.store.listFiles({userId: 2, topicId: 10})[0]!.id, name: "scan.pdf"},
@@ -2361,11 +2287,10 @@ function editMessage(f: ReturnType<typeof fixture>, original: TelegramUpdate, te
 test("a stopped variant of a task with compacted history keeps the active answer and can be retried", {timeout: 8000}, async (t) => {
   const f = fixture(t);
   f.telegram.downloadFile = async () => Buffer.from("new notes");
-  f.store.put({userId: 2, topicId: 10, threadId: "old-thread", contextPressure: true, history: [
+  f.store.put({userId: 2, topicId: 10, threadId: "old-thread", summary:"Remember the old notes", history: [
     {role: "user", text: "remember old notes", attachments: [{name: "old.txt", text: "old notes", images: []}]},
     {role: "assistant", text: "old answer"},
   ]});
-  f.engine.summarize = async () => "Remember the old notes";
   const draft = Promise.withResolvers<number>();
   const secondStarted = Promise.withResolvers<void>();
   f.engine.run = async request => {
@@ -2406,9 +2331,9 @@ test("a stopped variant of a task with compacted history keeps the active answer
   for (const request of f.requests.slice(1)) {
     assert.equal(request.threadId, undefined);
     assert.equal(request.summary, "Remember the old notes");
-    assert.deepEqual(request.history, []);
+    assert.equal(request.history[0].text,"remember old notes");
     assert.equal(request.attachments[0].name, "new.txt");
-    assert.deepEqual(request.files.map(({name}: {name: string}) => name), ["new.txt", "old.txt"]);
+    assert.deepEqual(request.files.map(({name}: {name: string}) => name), ["new.txt"]);
   }
   assert.equal(f.sent.at(-1)!.text, "answer 3");
 });

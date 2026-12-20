@@ -192,12 +192,6 @@ export interface ConversationMessage {
   imageIds?: string[];
 }
 
-export interface SummaryRequest extends ModelSelection {
-  summary?: string;
-  text: string;
-  signal: AbortSignal;
-}
-
 export interface ModelInfo {
   id: string;
   displayName?: string;
@@ -233,7 +227,7 @@ export interface ModelRequest extends ModelSelection {
 
 export type ModelProgress =
   | { kind: "text"; delta: string }
-  | { kind: "stage"; stage: "responding" | "computing" | "documents" | "images" | "searching" };
+  | { kind: "stage"; stage: "responding" | "documents" | "images" | "searching" };
 
 export class RequestStopped extends Error {
   constructor() { super("User stopped the task"); }
@@ -244,7 +238,6 @@ export interface ModelResponse {
   threadId: string;
   images: GeneratedImage[];
   fileIds?: string[];
-  contextPressure?: boolean;
   /** A failed turn or tool can still produce files or images worth delivering. */
   incomplete?: true;
 }
@@ -253,7 +246,6 @@ export interface ModelEngine {
   restrict?(allowed:readonly number[]):Promise<void>;
   run(request: ModelRequest): Promise<ModelResponse>;
   restoreStoppedThread?(threadId: string, requestId: string, address: DialogueAddress): Promise<boolean>;
-  summarize(request: SummaryRequest): Promise<string>;
   generateTopicTitle(text: string, signal: AbortSignal): Promise<string | undefined>;
   listModels(signal?: AbortSignal): Promise<ModelInfo[]>;
   deleteThread(threadId: string): Promise<void>;

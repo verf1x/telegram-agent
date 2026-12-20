@@ -108,7 +108,6 @@ const engine = {
     return { text: "answer:" + text, threadId, images: [] };
   },
   async deleteThread() {},
-  async summarize() { return "synthetic summary"; },
 };
 
 async function getUpdates() {

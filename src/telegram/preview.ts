@@ -5,7 +5,6 @@ export const STOP_CALLBACK = 'stop:';
 
 const stages = {
   responding: 'Готовлю ответ',
-  computing: 'Выполняю вычисления',
   documents: 'Работаю с файлами',
   images: 'Создаю изображение',
   searching: 'Ищу информацию',

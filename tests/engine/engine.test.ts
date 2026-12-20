@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp,rm,readFile,writeFile } from 'node:fs/promises';
+import { mkdir,mkdtemp,rm,readFile,writeFile,truncate } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join,resolve } from 'node:path';
 import { CodexEngine } from '../../src/codex/engine.ts';
@@ -51,7 +51,7 @@ test('long lecture pages all reach native input, including when restored from hi
  }finally{await engine.close();await rm(runtimeDir,{recursive:true,force:true});}
 });
 
-test('resumed native dialogs retain old images and interrupted dialogs rebuild them as images',async()=>{
+test('resumed native dialogs retain old images and interrupted dialogs never silently restart',async()=>{
  const runtimeDir=await mkdtemp(join(tmpdir(),'verfix-engine-test-'));
  const options={runtimeDir,codexCommand:resolve('tests/fixtures/codex.mjs')};
  let engine=new CodexEngine(options);
@@ -66,12 +66,7 @@ test('resumed native dialogs retain old images and interrupted dialogs rebuild t
   const abort=new AbortController();
   await assert.rejects(engine.run({...base,threadId:first.threadId,text:'wait',
    signal:AbortSignal.any([abort.signal,AbortSignal.timeout(5000)]),onProgress:()=>abort.abort()}),/cancelled/);
-  const rebuilt=await engine.run({...base,threadId:first.threadId,text:'inspect-input',history});
-  assert.notEqual(rebuilt.threadId,first.threadId);
-  const input=JSON.parse(rebuilt.text);
-  assert.deepEqual(input.filter((item:any)=>item.type==='image'),[{type:'image',url:'data:image/png;base64,'+png}]);
-  assert.ok(input.some((item:any)=>item.text?.includes('Complete saved document')));
-  assert.ok(input.filter((item:any)=>item.type==='text').every((item:any)=>!item.text.includes(png)));
+  await assert.rejects(engine.run({...base,threadId:first.threadId,text:'inspect-input',history}),/продолжить диалог/);
  }finally{await engine.close();await rm(runtimeDir,{recursive:true,force:true});}
 });
 
@@ -137,60 +132,28 @@ test('oversized current input fails safely without persisting or silently trunca
  }finally{await engine.close();await rm(runtimeDir,{recursive:true,force:true});}
 });
 
-test('summarization uses an ephemeral tool-free turn and the next thread gets its bounded context',async()=>{
- const runtimeDir=await mkdtemp(join(tmpdir(),'verfix-engine-test-'));
- const engine=new CodexEngine({runtimeDir,codexCommand:resolve('tests/fixtures/codex.mjs')});
- const model={model:'gpt-6.1-sol',effort:'medium',signal:new AbortController().signal};
- try {
-  const summary=await engine.summarize({...model,summary:'Keep the invoice date',text:'The newer copy is authoritative'});
-  assert.deepEqual(JSON.parse(summary),{
-   data:{previousSummary:'Keep the invoice date',completedMessages:'The newer copy is authoritative'},
-   dynamicTools:[],permissions:'bot',
-  });
-  const result=await engine.run({...model,userId:1,text:'inspect-input',summary,history:[
-   {role:'user',text:'x'.repeat(75_000)},
-   {role:'assistant',text:'Old, already summarized answer'},
-   {role:'user',text:'Use the updated date'},
-   {role:'assistant',text:'Understood'},
-  ],onThread:()=>{}});
-  const input=JSON.parse(result.text);
-  assert.ok(input.some((item:any)=>item.text?.includes('Keep the invoice date')));
-  assert.ok(input.some((item:any)=>item.text?.includes('Use the updated date')));
-  assert.ok(!input.some((item:any)=>item.text?.includes('Old, already summarized answer')));
- }finally{await engine.close();await rm(runtimeDir,{recursive:true,force:true});}
-});
-
-test('model context pressure is reported separately from the transport limit',async()=>{
+test('Codex owns compaction and reports a hard context error',async()=>{
  const runtimeDir=await mkdtemp(join(tmpdir(),'verfix-engine-test-'));
  const engine=new CodexEngine({runtimeDir,codexCommand:resolve('tests/fixtures/codex.mjs')});
  const base={model:'gpt-6.1-sol',effort:'medium',userId:1,signal:new AbortController().signal,onThread:()=>{}};
  try {
   const response=await engine.run({...base,text:'context-window-pressure'});
-  assert.equal(response.contextPressure,true);
+  assert.ok(!('contextPressure' in response));
   assert.equal(response.text,'Answered within model window');
   await assert.rejects(engine.run({...base,text:'context-window-exceeded'}),/окно контекста модели/);
  }finally{await engine.close();await rm(runtimeDir,{recursive:true,force:true});}
 });
 
-test('the material tool returns a saved scan as native images and denies IDs outside the dialogue',async()=>{
- const runtimeDir=await mkdtemp(join(tmpdir(),'verfix-engine-test-'));
+test('a failed resume never starts a replacement or exposes provider details',async t=>{
+ const runtimeDir=await mkdtemp(join(tmpdir(),'verfix-resume-'));
  const engine=new CodexEngine({runtimeDir,codexCommand:resolve('tests/fixtures/codex.mjs')});
- const attachment={name:'legacy-scan.pdf',text:'Old scan contents',images:[{name:'page.png',mime:'image/png',base64:png}]};
- const bytes=Buffer.from(JSON.stringify(attachment));
- const id='11111111-1111-4111-8111-111111111111';
- const file={id,name:attachment.name,prepared:true as const,mime:'application/json',size:bytes.length};
- let reads=0;
- const base={userId:1,topicId:12,model:'gpt-6.1-sol',effort:'medium',signal:new AbortController().signal,onThread:()=>{},
-  text:'read-material:'+id,readFile:(requested:string)=>{reads++;assert.equal(requested,id);return bytes;}};
- try {
-  const response=JSON.parse((await engine.run({...base,files:[file]})).text);
-  assert.equal(response.success,true);
-  assert.ok(response.contentItems.some((item:any)=>item.type==='inputImage'&&item.imageUrl==='data:image/png;base64,'+png));
-  assert.ok(response.contentItems.some((item:any)=>item.text?.includes('Old scan contents')));
-  const denied=JSON.parse((await engine.run({...base,topicId:13,files:[]})).text);
-  assert.equal(denied.success,false);
-  assert.equal(reads,1);
- }finally{await engine.close();await rm(runtimeDir,{recursive:true,force:true});}
+ t.after(async()=>{await engine.close();await rm(runtimeDir,{recursive:true,force:true});});
+ const base={userId:1,model:'gpt-6.1-sol',effort:'medium',text:'remember:OLD',signal:new AbortController().signal,onThread:()=>{}};
+ const first=await engine.run(base);
+ await writeFile(join(runtimeDir,'codex','dialogs',first.threadId,'home','reject-resume'),'1');
+ const follow={...base,threadId:first.threadId,text:'recall'};
+ await assert.rejects(engine.run(follow),(error:Error)=>/продолжить диалог/.test(error.message)&&!error.message.includes('PRIVATE'));
+ assert.equal((await engine.run(follow)).text,'OLD');
 });
 
 test('catalog preserves supported model and reasoning levels',async()=>{
@@ -253,68 +216,6 @@ test('a dialog persists its thread before returning only the final answer',async
  } finally {await engine.close();await rm(runtimeDir,{recursive:true,force:true});}
 });
 
-const pythonPath=process.env.VERFIX_TEST_PYTHON;
-test('a dialog calculates without host files, secrets, networking or process creation',{skip:!pythonPath},async()=>{
- const runtimeDir=await mkdtemp(join(tmpdir(),'verfix-engine-test-'));
- const engine=new CodexEngine({runtimeDir,codexCommand:resolve('tests/fixtures/codex.mjs'),pythonPath});
- try {
-  const code=`import os,socket,json
-report={'answer':6*7,'env':sorted(os.environ),'host':any(os.path.exists(p) for p in ['/home/nikita/.codex/auth.json','/etc/passwd','/proc/1/root/home/nikita','/run','/sys'])}
-for label,action in [('inet',lambda:socket.socket(socket.AF_INET)),('unix',lambda:socket.socket(socket.AF_UNIX)),('fork',os.fork)]:
- try: action();report[label]='allowed'
- except OSError as e: report[label]=e.errno
-print(json.dumps(report))`;
-  const result=await engine.run({userId:123,text:'compute:'+code,model:'gpt-6.1-sol',effort:'medium',signal:new AbortController().signal,onThread:()=>{}});
-  const tool=JSON.parse(result.text);const report=JSON.parse(tool.stdout);
-  assert.equal(report.answer,42);assert.equal(report.host,false);assert.equal(report.inet,1);assert.equal(report.unix,1);assert.equal(report.fork,1);
-  assert.deepEqual(report.env,['HOME','LANG','MKL_NUM_THREADS','MPLBACKEND','MPLCONFIGDIR','OMP_NUM_THREADS','OPENBLAS_NUM_THREADS','PATH','PWD']);
- }finally {await engine.close();await rm(runtimeDir,{recursive:true,force:true});}
-});
-
-test('a dialog returns a validated PNG from its own isolated calculation',{skip:!pythonPath},async()=>{
- const runtimeDir=await mkdtemp(join(tmpdir(),'verfix-engine-test-'));
- const engine=new CodexEngine({runtimeDir,codexCommand:resolve('tests/fixtures/codex.mjs'),pythonPath});
- try {
-  const result=await engine.run({userId:123,text:'compute:import numpy as np\nimport matplotlib.pyplot as plt\nx=np.arange(5);plt.plot(x,x*x);plt.savefig("/work/result.png")\nprint("squares plotted")',model:'gpt-6.1-sol',effort:'medium',signal:new AbortController().signal,onThread:()=>{}});
-  assert.equal(JSON.parse(result.text).stdout,'squares plotted\n');assert.equal(result.images.length,1);
-  assert.equal(Buffer.from(result.images[0]!.bytes).subarray(0,8).toString('hex'),'89504e470d0a1a0a');
- }finally {await engine.close();await rm(runtimeDir,{recursive:true,force:true});}
-});
-
-test('calculation cannot create files through Python or raw syscalls, or exceed slot size',{skip:!pythonPath},async()=>{
- const runtimeDir=await mkdtemp(join(tmpdir(),'verfix-engine-test-'));
- const engine=new CodexEngine({runtimeDir,codexCommand:resolve('tests/fixtures/codex.mjs'),pythonPath});
- try {
-  const code=`import os,json,ctypes
-report={}
-for label,fn in [('create',lambda:os.open('/work/new',os.O_WRONLY|os.O_CREAT)),('tmpfile',lambda:os.open('/work',os.O_RDWR|os.O_TMPFILE)),('mkdir',lambda:os.mkdir('/tmp/new')),('symlink',lambda:os.symlink('/etc/passwd','/work/result.png')),('link',lambda:os.link('/work/scratch-0.txt','/work/new')),('root',lambda:open('/new','w')),('device',lambda:open('/dev/new','w'))]:
- try: fn();report[label]='allowed'
- except OSError: report[label]='denied'
-with open('/work/scratch-0.txt','w') as f: f.write('existing file works')
-report['existing']=open('/work/scratch-0.txt').read()
-report['work_bytes']=os.statvfs('/work').f_blocks*os.statvfs('/work').f_frsize
-report['tmp_bytes']=os.statvfs('/tmp').f_blocks*os.statvfs('/tmp').f_frsize
-try: os.truncate('/work/scratch-0.txt',10*1024*1024);report['size']='allowed'
-except OSError: report['size']='denied'
-libc=ctypes.CDLL(None,use_errno=True)
-report['raw_create']=libc.syscall(257,-100,b'/work/raw',os.O_CREAT|os.O_WRONLY,0o600)
-report['raw_errno']=ctypes.get_errno()
-print(json.dumps(report))`;
-  const result=await engine.run({userId:123,text:'compute:'+code,model:'gpt-6.1-sol',effort:'medium',signal:new AbortController().signal,onThread:()=>{}});
-  const report=JSON.parse(JSON.parse(result.text).stdout);
-  assert.deepEqual(report,{create:'denied',tmpfile:'denied',mkdir:'denied',symlink:'denied',link:'denied',root:'denied',device:'denied',existing:'existing file works',work_bytes:67108864,tmp_bytes:33554432,size:'denied',raw_create:-1,raw_errno:1});
- }finally {await engine.close();await rm(runtimeDir,{recursive:true,force:true});}
-});
-
-test('malformed generated images never become attachments',{skip:!pythonPath},async()=>{
- const runtimeDir=await mkdtemp(join(tmpdir(),'verfix-engine-test-'));
- const engine=new CodexEngine({runtimeDir,codexCommand:resolve('tests/fixtures/codex.mjs'),pythonPath});
- try {
-  const result=await engine.run({userId:123,text:'compute:open("/work/result.png","wb").write(b"not an image")',model:'gpt-6.1-sol',effort:'medium',signal:new AbortController().signal,onThread:()=>{}});
-  assert.deepEqual(result.images,[]);assert.match(result.text,/unavailable|limit/);
- }finally {await engine.close();await rm(runtimeDir,{recursive:true,force:true});}
-});
-
 test('dialogs resume independently after restart and deleted context cannot resume',async()=>{
  const runtimeDir=await mkdtemp(join(tmpdir(),'verfix-engine-test-'));
  const options={runtimeDir,codexCommand:resolve('tests/fixtures/codex.mjs')};
@@ -326,22 +227,9 @@ test('dialogs resume independently after restart and deleted context cannot resu
   assert.equal((await query(1,'recall',first.threadId)).text,'ALPHA');assert.equal((await query(2,'recall',second.threadId)).text,'BETA');
   await assert.rejects(query(2,'recall',first.threadId),/unavailable/);
   await engine.deleteThread(first.threadId);
-  await assert.rejects(query(1,'recall',first.threadId),/unavailable/);
+  await assert.rejects(query(1,'recall',first.threadId),/продолжить диалог/);
   assert.equal((await query(2,'recall',second.threadId)).text,'BETA');
  }finally {await engine.close();await rm(runtimeDir,{recursive:true,force:true});}
-});
-
-test('cancelling a calculation stops it and the next request uses a fresh thread',{skip:!pythonPath},async()=>{
- const runtimeDir=await mkdtemp(join(tmpdir(),'verfix-engine-test-'));
- const engine=new CodexEngine({runtimeDir,codexCommand:resolve('tests/fixtures/codex.mjs'),pythonPath});
- const abort=new AbortController();let saved='';let timer:NodeJS.Timeout|undefined;
- try {
-  const started=Date.now();
-  await assert.rejects(engine.run({userId:123,text:'compute:while True: pass',model:'gpt-6.1-sol',effort:'medium',signal:abort.signal,onThread:id=>{saved=id;timer=setTimeout(()=>abort.abort(),1200);}}),/cancelled/);
-  assert.ok(Date.now()-started<5000,'cancellation returns promptly');
-  const next=await engine.run({userId:123,threadId:saved,text:'six times seven',history:[{role:'user',text:'hello'},{role:'assistant',text:'completed answer'}],model:'gpt-6.1-sol',effort:'medium',signal:new AbortController().signal,onThread:()=>{}});
-  assert.notEqual(next.threadId,saved);assert.equal(next.text,'42');
- }finally {if(timer)clearTimeout(timer);await engine.close();await rm(runtimeDir,{recursive:true,force:true});}
 });
 
 test('cancellation while opening a saved dialog preserves its completed context',async()=>{
@@ -419,6 +307,7 @@ test('new and restarted dialogs enable artwork and documents while retaining the
   for(const [index,response] of [first,resumed].entries()){
    const report=JSON.parse(response.text);
    assert.equal(report.threadMethod,index?'thread/resume':'thread/start');
+   assert.match(report.config,/web_search = "live"/);
    assert.match(report.config,/image_generation = true/);
    assert.match(report.config,/omit_app_server_notification_media = false/);
    for(const feature of ['shell_tool','view_image','apps','plugins','hooks','computer_use','in_app_browser','code_mode','multi_agent','memories','request_permissions_tool'])assert.ok(report.config.includes(feature+' = false'));
@@ -426,13 +315,9 @@ test('new and restarted dialogs enable artwork and documents while retaining the
    assert.deepEqual(report.turnParams.environments,[]);
    if(index===0)assert.deepEqual(report.threadParams.environments,[]);
    assert.equal(report.threadParams.permissions,'bot');assert.equal(report.turnParams.permissions,'bot');
-   assert.match(report.threadParams.developerInstructions,/image_gen__imagegen/);
-   assert.match(report.threadParams.developerInstructions,/num_last_images_to_include/);
-   assert.match(report.threadParams.developerInstructions,/API key/);
-   assert.match(report.threadParams.developerInstructions,/isolated_workspace/);
+   assert.doesNotMatch(report.threadParams.developerInstructions,/isolated_|dialogue_materials|image_gen|Python/);
    assert.match(report.threadParams.developerInstructions,/export_files/);
-   assert.match(report.threadParams.developerInstructions,/Existing threads may expose only isolated_compute/);
-   if(index===0)assert.deepEqual(report.threadParams.dynamicTools.map((tool:any)=>tool.name),['isolated_compute','isolated_workspace','export_files','dialogue_materials']);
+   if(index===0)assert.deepEqual(report.threadParams.dynamicTools.map((tool:any)=>tool.name),['export_files']);
   }
  }finally{await engine.close();await rm(runtimeDir,{recursive:true,force:true});}
 });
@@ -451,11 +336,9 @@ test('resume refreshes model-visible document instructions and current materials
   const resumed=await engine.run({...base,threadId:first.threadId,files});
   assert.equal(resumed.threadId,first.threadId);
   const report=JSON.parse(resumed.text);
-  assert.match(report.modelInstructions,/isolated_workspace/);
+  assert.doesNotMatch(report.modelInstructions,/isolated_|dialogue_materials/);
   assert.match(report.modelInstructions,/export_files/);
-  assert.match(report.modelInstructions,/Existing threads may expose only isolated_compute/);
-  assert.match(report.modelInstructions,/saved\.pdf/);
-  assert.match(report.modelInstructions,/\/work\/materials\/11111111-1111-4111-8111-111111111111\.pdf/);
+  assert.ok(report.modelInstructions.includes('/work/materials/index.json'));
  }finally{await engine.close();await rm(runtimeDir,{recursive:true,force:true});}
 });
 
@@ -474,7 +357,7 @@ test('completed native images survive another image hitting quota with their exp
  }finally{await engine.close();await rm(runtimeDir,{recursive:true,force:true});}
 });
 
-test('a failed turn retains its completed native image but is rebuilt on the next request',async()=>{
+test('a failed turn retains its completed native image without silently replacing the thread',async()=>{
  const runtimeDir=await mkdtemp(join(tmpdir(),'verfix-engine-test-'));
  const engine=new CodexEngine({runtimeDir,codexCommand:resolve('tests/fixtures/codex.mjs')});
  const base={userId:1,model:'gpt-6.1-sol',effort:'medium',signal:new AbortController().signal,onThread:()=>{}};
@@ -484,9 +367,7 @@ test('a failed turn retains its completed native image but is rebuilt on the nex
   assert.equal(result.images.length,1);
   assert.match(result.text,/^Created artwork\n\n/);
   assert.match(result.text,/часть изображений/);
-  const next=await engine.run({...base,threadId:result.threadId,text:'native-image:valid'});
-  assert.notEqual(next.threadId,result.threadId);assert.equal(next.images.length,1);
-  assert.equal(next.incomplete,undefined);
+  await assert.rejects(engine.run({...base,threadId:result.threadId,text:'native-image:valid'}),/продолжить диалог/);
  }finally{await engine.close();await rm(runtimeDir,{recursive:true,force:true});}
 });
 
@@ -573,8 +454,7 @@ test('cancelling native generation returns promptly and does not reuse its incom
  const base={userId:1,model:'gpt-6.1-sol',effort:'medium',signal:abort.signal,onThread:(id:string)=>{saved=id;timer=setTimeout(()=>abort.abort(),200);}};
  try {
   await assert.rejects(engine.run({...base,text:'native-image:wait'}),/cancelled/);
-  const next=await engine.run({...base,threadId:saved,text:'native-image:valid',signal:new AbortController().signal,onThread:()=>{}});
-  assert.notEqual(next.threadId,saved);assert.equal(next.images.length,1);
+  await assert.rejects(engine.run({...base,threadId:saved,text:'native-image:valid',signal:new AbortController().signal,onThread:()=>{}}),/продолжить диалог/);
  }finally{if(timer)clearTimeout(timer);await engine.close();await rm(runtimeDir,{recursive:true,force:true});}
 });
 
@@ -626,12 +506,24 @@ test('cancelled thread allocation creates no native files after its cleanup has 
  } finally {await engine.close();await rm(runtimeDir,{recursive:true,force:true});}
 });
 
-for(const scenario of ['complete','partial','legacy','missing-first'])test('document tool exports completed files through persistence: '+scenario,{skip:!process.env.VERFIX_TEST_FILES},async()=>{
+async function exportFixture(root:string,stream=false){
+  const work=join(root,'work'), originals=join(root,'originals');
+  await mkdir(join(work,'materials'),{recursive:true});
+  await mkdir(originals);
+  await writeFile(join(work,'result.csv'),'a,b\n1,2');
+  if(stream){
+    for(let i=0;i<12;i++)await writeFile(join(work,i+'.csv'),'');
+    await truncate(join(work,'0.csv'),51*1024*1024);
+  }
+  return ()=>({work,originals});
+}
+
+for(const scenario of ['complete','partial','missing-first'])test('document tool exports completed files through persistence: '+scenario,{skip:!process.env.VERFIX_TEST_FILES},async()=>{
  const runtimeDir=await mkdtemp(join(tmpdir(),'verfix-engine-files-'));
  const engine=new CodexEngine({runtimeDir,codexCommand:resolve('tests/fixtures/codex.mjs')});
  const files:any[]=[];
  try {
-  const result=await engine.run({userId:2,text:'files:'+scenario,model:'gpt-6.1-sol',effort:'medium',signal:new AbortController().signal,onThread:()=>{},onFile:async file=>{
+  const result=await engine.run({workspace:await exportFixture(runtimeDir),userId:2,text:'files:'+scenario,model:'gpt-6.1-sol',effort:'medium',signal:new AbortController().signal,onThread:()=>{},onFile:async file=>{
    files.push(file);return {id:'stored-'+files.length,name:file.name,mime:file.mime,size:file.bytes.length};
   }});
   assert.equal(files.length,1);assert.equal(Buffer.from(files[0].bytes).toString(),'a,b\n1,2');
@@ -692,7 +584,7 @@ test('local export_files routes a large Docker result through streaming persiste
   t.after(async()=>{ await engine.close(); await rm(runtimeDir,{recursive:true,force:true}); });
   let size=0;
   const result=await engine.run({
-    userId:2,text:'files:stream',model:'gpt-6.1-sol',effort:'medium',
+    workspace:await exportFixture(runtimeDir,true),userId:2,text:'files:stream',model:'gpt-6.1-sol',effort:'medium',
     signal:AbortSignal.timeout(30000),onThread:()=>{},
     onFile:async()=>assert.fail('buffered export'),
     onStreamFile:async ({chunks,name,mime})=>{
@@ -736,7 +628,6 @@ test('photo beyond the RPC frame stays accessible alongside a native editing ref
     files,attachments:files.map(file=>({name:file.name,text:'',images:[],photo:true,originalFileId:file.id})),
     readFile:(key:string)=>{assert.equal(key,'sample');return jpeg;}};
   const policy=JSON.parse((await engine.run({...base,text:'native-image:policy'})).text);
-  assert.match(policy.modelInstructions,/num_last_images_to_include/);
   assert.ok(policy.turnParams.input.some((item:any)=>item.text?.includes('/work/materials/bGFyZ2U.jpg')));
   assert.deepEqual(policy.turnParams.input.filter((item:any)=>item.type==='image'),
     [{type:'image',url:'data:image/jpeg;base64,'+jpeg.toString('base64')}]);
@@ -744,4 +635,16 @@ test('photo beyond the RPC frame stays accessible alongside a native editing ref
     /Codex.*фото/.test(error.message) && !error.message.includes('SECRET'));
   const edited=await engine.run({...base,text:'native-image:edit-reference'});
   assert.deepEqual(Buffer.from(edited.images[0]!.bytes),await readFile('tests/fixtures/attachments/tiny.png'));
+});
+
+test('web search on a resumed turn keeps Markdown, formulas, tables and code intact',async t=>{
+  const runtimeDir=await mkdtemp(join(tmpdir(),'verfix-search-'));
+  const engine=new CodexEngine({runtimeDir,codexCommand:resolve('tests/fixtures/codex.mjs')});
+  t.after(async()=>{await engine.close();await rm(runtimeDir,{recursive:true,force:true});});
+  const base={userId:1,model:'gpt-6.1-sol',effort:'medium',signal:new AbortController().signal,onThread:()=>{}};
+  const first=await engine.run({...base,text:'start'});
+  const events:ModelProgress[]=[];
+  const answer=await engine.run({...base,threadId:first.threadId,text:'search',onProgress:event=>events.push(event)});
+  assert.deepEqual(events,[{kind:'stage',stage:'searching'},{kind:'stage',stage:'responding'}]);
+  assert.equal(answer.text,'[Data](https://example.org)\n\n| x |\n|---|\n| $x^2$ |\n\n```js\nx*x\n```');
 });

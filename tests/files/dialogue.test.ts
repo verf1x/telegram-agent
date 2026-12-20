@@ -26,7 +26,7 @@ test('a restored legacy dialogue keeps its session, originals, results and work 
   try { await backup(db, path); } finally { db.close(); }
   let store = openLocalStore(path);
   const mounts = store.workspace(address, 'task', [a,b])!;
-  assert.deepEqual(readdirSync(mounts.originals).sort(), [a.id+'.txt', b.id+'.txt'].sort());
+  assert.deepEqual(readdirSync(mounts.originals).sort(), ['index.json',a.id+'.txt', b.id+'.txt'].sort());
   assert.equal(readFileSync(join(mounts.originals,a.id+'.txt'),'utf8'),'input');
   assert.equal(readFileSync(join(mounts.originals,b.id+'.txt'),'utf8'),'output');
   writeFileSync(join(mounts.work,'draft'),'progress');
@@ -40,7 +40,7 @@ test('a restored legacy dialogue keeps its session, originals, results and work 
   assert.deepEqual(store.get(address), {...state, request:{...state.request,savedAttachments:{telegram:a.id},fileIds:[b.id]}});
   const next = store.workspace(address,'task',[a])!;
   assert.equal(readFileSync(join(next.work,'draft'),'utf8'),'progress');
-  assert.deepEqual(readdirSync(next.originals), [a.id+'.txt']);
+  assert.deepEqual(readdirSync(next.originals).sort(), [a.id+'.txt','index.json'].sort());
   assert.equal(Buffer.from(store.readFile(address,b.id)).toString(),'output');
 });
 
@@ -167,7 +167,10 @@ test('interrupted migration retains prepared-only records and legacy topic owner
   assert.equal(store.get(address).threadId,'legacy');
   const mounts = store.workspace(address,'task',store.listFiles(address))!;
   assert.equal(mounts.work,work);
-  assert.deepEqual(readdirSync(mounts.originals).sort(),[a.id+'.txt',b.id+'.txt'].sort());
+  const index=JSON.parse(readFileSync(join(mounts.originals,'index.json'),'utf8'));
+  assert.equal(index.length,3);
+  assert.deepEqual(index.find((entry:any)=>entry.id===id),{id,name:'scan.pdf',path:'/work/materials/'+id+'.json',prepared:true});
+  assert.deepEqual(JSON.parse(readFileSync(join(mounts.originals,id+'.json'),'utf8')),attachment);
   assert.equal(readFileSync(join(mounts.originals,a.id+'.txt'),'utf8'),'one');
   assert.equal(readFileSync(join(mounts.originals,b.id+'.txt'),'utf8'),'two');
   assert.deepEqual(JSON.parse(Buffer.from(store.readFile(address,id)).toString()),attachment);

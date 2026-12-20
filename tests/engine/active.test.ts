@@ -19,13 +19,23 @@ test('real app-server resumes only inside Docker with synthetic credentials',{sk
   mkdirSync(join(root,'.codex'));
   writeFileSync(join(root,'.codex/auth.json'),JSON.stringify({auth_mode:'chatgpt',tokens:{access_token:'synthetic'}}));
   let pending='',output='',extra='',mode='normal';
+  let denied='';
+  let schemas:string[]=[],history='',exported=false;
   const cancel=new AbortController();
   const running=(id:string)=>execFileSync('docker',['ps','-q','--filter','id='+id]).length>0;
   const server=createServer(async(req,res)=>{
     let body='';
     for await(const chunk of req)body+=chunk;
     const data=JSON.parse(body);
-    const result=data.input.find((x:any)=>x.type==='function_call_output' && x.call_id===pending);
+    schemas=data.tools.map((tool:any)=>tool.name);
+    history=JSON.stringify(data.input);
+    let result=data.input.find((x:any)=>x.type==='function_call_output' && x.call_id===pending);
+    const obsolete=mode==='obsolete' && !result;
+    if(mode==='obsolete' && result){
+      denied=JSON.stringify(result.output);
+      result=undefined;
+      mode='normal';
+    }
     if(result){
       output=result.output;
       if(mode==='drop'){
@@ -40,7 +50,11 @@ test('real app-server resumes only inside Docker with synthetic credentials',{sk
       }
       if(mode==='stop'){cancel.abort();return res.end();}
     }
-    const item=result?{type:'message',role:'assistant',phase:'final_answer',content:[{type:'output_text',text:'OK'}]}:
+    const select=result && mode==='export' && !exported;
+    if(select)exported=true;
+    const item=obsolete?{type:'function_call',name:'isolated_compute',call_id:pending=randomUUID(),
+      arguments:JSON.stringify({code:JSON.stringify({command:'touch /work/obsolete'})})}:select?{type:'function_call',name:'export_files',call_id:pending=randomUUID(),
+      arguments:JSON.stringify({files:[{path:'/work/edited.xlsx',name:'edited.xlsx',mime:'application/octet-stream'}]})}:result?{type:'message',role:'assistant',phase:'final_answer',content:[{type:'output_text',text:'OK'}]}:
       {type:'function_call',name:'exec_command',call_id:pending=randomUUID(),arguments:JSON.stringify({
         cmd:`set -e; test -f /.dockerenv; test ! -e ${root}/.codex/auth.json; test ! -e /var/run/docker.sock; test ! -e "$HOME/.codex/auth.json"; test ! -e /run/docker.sock; test ! -w /work/materials; hostname >> /work/result; ${extra} echo PASS`
       })};
@@ -52,8 +66,15 @@ test('real app-server resumes only inside Docker with synthetic credentials',{sk
   });
   await new Promise<void>(ok=>server.listen(0,'127.0.0.1',ok));
   const port=(server.address() as {port:number}).port;
+  // Seed the actual app-server with the old tools on first start only.
+  const legacy=['isolated_compute','isolated_workspace','dialogue_materials'];
+  const tools=legacy.map(name=>({type:'function',name,description:'Legacy operation',
+    inputSchema:{type:'object',properties:{code:{type:'string'}},additionalProperties:false}}));
   const command=join(root,'wrapper');
-  writeFileSync(command,`#!/bin/sh
+  writeFileSync(command,`#!/bin/bash
+if [[ -f "${root}/seed" ]]; then
+  exec < <(sed -u 's/"dynamicTools":\\[/"dynamicTools":[${JSON.stringify(tools).slice(1,-1)},/')
+fi
 exec "${binary}" "$@" -c 'model_provider="fixture"' -c 'model_providers.fixture={name="Fixture",base_url="http://127.0.0.1:${port}/v1",wire_api="responses"}'
 `,{mode:0o700});
   const engine=new CodexEngine({runtimeDir:root,codexCommand:command,execBinary:binary});
@@ -61,13 +82,20 @@ exec "${binary}" "$@" -c 'model_provider="fixture"' -c 'model_providers.fixture=
     const request={userId:1,model:'gpt-5.5',effort:'medium',text:'test',onThread:()=>{},
       workspace:()=>({work,originals}),signal:new AbortController().signal};
     const start=performance.now();
-    const first=await engine.run(request);
+    writeFileSync(join(root,'seed'),'');
+    const first=await engine.run({...request,text:'OLD_MARKER '+ 'long history '.repeat(5500)});
+    rmSync(join(root,'seed'));
     const cold=performance.now()-start;
     assert.match(output,/PASS/);
     output='';pending='';
     const resume=()=>engine.run({...request,threadId:first.threadId});
+    mode='obsolete';
     const again=performance.now();
     await resume();
+    assert.match(denied,/retired/);
+    assert.ok(!existsSync(join(work,'obsolete')));
+    for(const name of [...legacy,'export_files','exec_command'])assert.ok(schemas.includes(name),name);
+    assert.ok(history.includes('OLD_MARKER'));
     console.log('Cold and resumed (ms)',Math.round(cold),Math.round(performance.now()-again));
     assert.match(output,/PASS/);
     // Resume a pre-upload thread. Only the provider is simulated.
@@ -124,6 +152,27 @@ assert f.readline().startswith(b"SSH-")';`;
       await delay(5000);
       console.log('Idle 5s, bytes and CPU us',readFileSync(join(group,'memory.current'),'utf8').trim(),cpu()-before);
     }
+    pending='';extra=`python -I - <<'PYTHON'
+from openpyxl import load_workbook
+import matplotlib.pyplot as plt
+n = int(load_workbook('/work/materials/${paths[2]}').active['B2'].value[1:3]) + 2
+assert n == 42
+plt.plot([0, n])
+plt.savefig('chart.png')
+PYTHON
+`;mode='export';
+    const selected:string[]=[];
+    const answer=await engine.run({...request,threadId:first.threadId,files,onFile:async file=>{
+      assert.deepEqual(Buffer.from(file.bytes),readFileSync(join(work,'edited.xlsx')));
+      selected.push(file.name);
+      return {id:'selected',name:file.name,mime:file.mime,size:file.bytes.length};
+    }});
+    assert.ok(history.includes('OLD_MARKER'));
+    assert.ok(history.includes('PASS'));
+    assert.ok(readFileSync(join(work,'chart.png')).length>1000);
+    assert.deepEqual(selected,['edited.xlsx']);
+    assert.deepEqual(answer.fileIds,['selected']);
+    assert.deepEqual(readFileSync(join(originals,paths[2]!)),bytes[2]);
     pending='';extra='';mode='drop';
     await assert.rejects(resume());
     assert.ok(!running(cid));

@@ -111,7 +111,7 @@ export class DirectoryPayloads {
     syncDirectory(this.directory);
   }
 
-  workspace(id: string, files: Array<{id:string; name:string; file_key:string; size:number}>) {
+  workspace(id: string, files: Array<{id:string; name:string; file_key:string; size:number; prepared?:number}>) {
     const work = this.folder(workPrefix, id);
     if (!lstatSync(work).isDirectory()) throw new MaterialStorageError();
     const target = join(work, "materials");
@@ -124,14 +124,18 @@ export class DirectoryPayloads {
     if (view && !view.isDirectory()) throw new MaterialStorageError();
     if (!view) mkdirSync(originals, {mode:0o700});
     else for (const name of readdirSync(originals)) unlinkSync(join(originals, name));
+    const index = [];
     for (const file of files) {
       const path = this.path(file.file_key);
       const info = lstatSync(path);
       if (!info.isFile() || info.nlink !== 1 || info.size !== file.size) throw new MaterialStorageError();
-      const destination = join(originals, materialName(file));
+      const name = materialName(file.prepared ? {id:file.id,name:'preview.json'} : file);
+      index.push({id:file.id,name:file.name,path:'/work/materials/'+name,prepared:Boolean(file.prepared)});
+      const destination = join(originals, name);
       linkSync(path, destination);
       this.links.set(file.file_key, destination);
     }
+    writeFileSync(join(originals,'index.json'),JSON.stringify(index),{flag:'wx',mode:0o600});
     return {work, originals};
   }
 

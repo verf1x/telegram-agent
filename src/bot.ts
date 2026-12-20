@@ -11,8 +11,6 @@ import type {
   ConfigSnapshot,
   ModelEngine,
   ModelInfo,
-  ModelSelection,
-  ModelResponse,
   OutgoingPart,
   SendOptions,
   TelegramMessage,
@@ -26,8 +24,6 @@ import {
   AttachmentError,
   AttachmentFileError,
   PhotoInputError,
-  ModelContextError,
-  ModelSelectionError,
   ResponseFileError,
   RequestStopped,
   isUserFacingRequestError,
@@ -38,7 +34,6 @@ import { DraftRateLimit, RequestPreview, STOP_CALLBACK } from "./telegram/previe
 import { TelegramError, UnconfirmedDocument } from "./telegram/transport.ts";
 import { dialogueOperations, SqliteStore, StoredDialogueError, StoredFileUnavailableError } from "./store.ts";
 import type { AttachmentTask, DialogueState, TaskSource } from "./store.ts";
-import { compactionInput, recentHistoryStart, SUMMARY_BYTES } from "./dialogue-context.ts";
 import { DEFAULT_TOPIC_TITLE, GENERIC_TOPIC_TITLE, safeTopicTitle, topicTitleInput } from "./topic-title.ts";
 interface Dependencies {
   config: ConfigSource;
@@ -564,8 +559,7 @@ export class BotController implements Bot {
     }
     this.rememberAttachmentRetry(current);
     delete current.request;
-    if (threadId && !restored) {
-      if (current.threadId === threadId) delete current.threadId;
+    if (threadId && threadId !== current.threadId && !restored) {
       this.retireThread(current, threadId);
     }
     this.deps.store.put(current);
@@ -624,7 +618,6 @@ export class BotController implements Bot {
       model: config.defaultModel,
       effort: config.defaultEffort,
     };
-    let engineStarted = false;
     try {
       this.ensureActive(address, request.id, controller.signal);
       if (address.topicId && this.deps.telegram.sendDraft) {
@@ -704,83 +697,58 @@ export class BotController implements Bot {
         ...(attachments ? {attachments} : {}),
         ...(inputMaterials.length ? {materials: inputMaterials} : {}),
       };
-      const start = previousTask ? 0 : state.contextPressure ? state.history.length : recentHistoryStart(state.history, incoming);
-      if (start > 0) {
-        preview?.stage("Обновляю контекст диалога");
-        const retainFrom = state.contextPressure ? start : recentHistoryStart(state.history, incoming, 0.5);
-        state = await this.compactHistory(state, retainFrom, request.id, selection, controller.signal);
-      }
-      this.ensureActive(address, request.id, controller.signal);
       preview?.stage("Готовлю ответ");
-      engineStarted = true;
       const live = preview;
       const visible = previousResult && new Set(previousResult.inputFileIds);
       const inactive = new Set([
         ...(state.inactiveFileIds ?? []),
         ...Object.values(state.attachmentRetry?.savedAttachments ?? {}),
       ]);
-      let inputFileIds: string[] = [];
-      const run = () => {
-        const files = this.deps.store.listFiles(address).filter(file =>
-          visible ? visible.has(file.id) : !inactive.has(file.id));
-        const availableIds = new Set(files.map(file => file.id));
-        inputFileIds = [...availableIds];
-        return this.abortable(this.deps.engine.run({
-          requestId: request.id,
-          userId,
-          topicId: address.topicId,
-          text: request.text,
-          ...(attachments ? { attachments } : {}),
-          ...selection,
-          ...(!previousTask && state.threadId ? {threadId: state.threadId} : {}),
-          history: previousTask ? state.history.slice(0, previousTask.historyIndex) : state.history,
-          ...(state.summary ? {summary: state.summary} : {}),
-          files,
-          ...(live ? {onProgress: (progress) => live.progress(progress)} : {}),
-          workspace: () => {
-            this.ensureActive(address,request.id,controller.signal);
-            return this.deps.store.workspace(address,request.id,files);
-          },
-          readFile: id => {
-            if (!availableIds.has(id)) throw new ResponseFileError("Файл недоступен в контексте задания.");
-            return this.deps.store.readFile(address, id);
-          },
-          ...(config.localTelegram ? {onStreamFile: (file:StreamFile) => {
-            this.ensureActive(address,request.id,controller.signal);
-            return this.deps.store.saveStream(address,request.id,file,controller.signal);
-          }} : {}),
-          onFile: async (file) => {
-            this.ensureActive(address,request.id,controller.signal);
-            return this.deps.store.saveResponseFile(address,request.id,file);
-          },
-          signal: controller.signal,
-          onThread: (id) => {
-            this.ensureActive(address, request.id, controller.signal);
-            const current = this.deps.store.get(address);
-            if (current.request?.id === request.id) {
-              current.request.threadId = id;
-              this.deps.store.put(current);
-            } else {
-              // The engine awaits this callback before creating native files.
-              throw new Error("Dialogue allocation cancelled");
-            }
-          },
-        }), controller.signal);
-      };
-      let response: ModelResponse;
-      try {
-        response = await run();
-      } catch (error) {
-        if (!(error instanceof ModelContextError) || previousTask || (!state.threadId && !state.history.length)) throw error;
-        const attempted = this.deps.store.get(address);
-        if (attempted.request?.fileIds?.length) throw error;
-        // The provider can exceed the estimate inside a turn. Retry once with the summary alone.
-        preview?.stage("Обновляю контекст диалога");
-        state = await this.compactHistory(attempted, attempted.history.length, request.id, selection, controller.signal);
-        this.ensureActive(address, request.id, controller.signal);
-        preview?.stage("Готовлю ответ");
-        response = await run();
-      }
+      const files = this.deps.store.listFiles(address).filter(file =>
+        visible ? visible.has(file.id) : !inactive.has(file.id));
+      const availableIds = new Set(files.map(file => file.id));
+      const inputFileIds = [...availableIds];
+      const response = await this.abortable(this.deps.engine.run({
+        requestId: request.id,
+        userId,
+        topicId: address.topicId,
+        text: request.text,
+        ...(attachments ? { attachments } : {}),
+        ...selection,
+        ...(!previousTask && state.threadId ? {threadId: state.threadId} : {}),
+        history: previousTask ? state.history.slice(0, previousTask.historyIndex) : state.history,
+        ...(state.summary ? {summary: state.summary} : {}),
+        files,
+        ...(live ? {onProgress: (progress) => live.progress(progress)} : {}),
+        workspace: () => {
+          this.ensureActive(address,request.id,controller.signal);
+          return this.deps.store.workspace(address,request.id,files);
+        },
+        readFile: id => {
+          if (!availableIds.has(id)) throw new ResponseFileError("Файл недоступен в контексте задания.");
+          return this.deps.store.readFile(address, id);
+        },
+        ...(config.localTelegram ? {onStreamFile: (file:StreamFile) => {
+          this.ensureActive(address,request.id,controller.signal);
+          return this.deps.store.saveStream(address,request.id,file,controller.signal);
+        }} : {}),
+        onFile: async (file) => {
+          this.ensureActive(address,request.id,controller.signal);
+          return this.deps.store.saveResponseFile(address,request.id,file);
+        },
+        signal: controller.signal,
+        onThread: (id) => {
+          this.ensureActive(address, request.id, controller.signal);
+          const current = this.deps.store.get(address);
+          if (current.request?.id === request.id) {
+            current.request.threadId = id;
+            this.deps.store.put(current);
+          } else {
+            // The engine awaits this callback before creating native files.
+            throw new Error("Dialogue allocation cancelled");
+          }
+        },
+      }), controller.signal);
       const current = this.deps.store.get(address);
       if (current.request?.id !== request.id) return;
       if (current.request.stopped) throw new RequestStopped();
@@ -816,10 +784,8 @@ export class BotController implements Bot {
           if (current.threadId !== response.threadId) retired = current.threadId;
           current.history.length = previousTask.historyIndex;
           this.hideFiles(current, previousResult.outputFileIds);
-          delete current.contextPressure;
         }
         current.threadId = response.threadId;
-        if (response.contextPressure) current.contextPressure = true;
         current.history.push(incoming, {
           role: "assistant", text: response.text,
           ...(imageIds.length ? {imageIds} : {}),
@@ -855,18 +821,13 @@ export class BotController implements Bot {
         await this.finishStopped(address, request.id);
         return;
       }
-      // A rejected or timed-out preflight leaves the completed native thread usable.
-      const rejectedBeforeTurn = current.request.threadId === undefined &&
-        (error instanceof ModelSelectionError || controller.signal.aborted);
-      const poisoned = engineStarted && !rejectedBeforeTurn
-        ? current.request.threadId ?? (request.repeat ? undefined : current.threadId)
-        : undefined;
+      const abandoned = current.request.threadId !== current.threadId ? current.request.threadId : undefined;
       const message = isUserFacingRequestError(error) ? error.message : controller.signal.aborted
         ? "Время обработки запроса истекло. Пожалуйста, повторите запрос."
         : "Не удалось обработать запрос. Пожалуйста, повторите позже.";
       if (error instanceof PhotoInputError) current.request.workspacePhotosOnly = true;
-      this.failRequest(current, poisoned, message);
-      if (poisoned) await this.cleanRetiredThreads(address);
+      this.failRequest(current, abandoned, message);
+      if (abandoned) await this.cleanRetiredThreads(address);
     } finally {
       this.preparing.delete(dialogueKey(address));
       clearTimeout(timer);
@@ -877,42 +838,6 @@ export class BotController implements Bot {
       this.previews.delete(key);
     }
     if (!this.closed) await this.deliver(address);
-  }
-  private async compactHistory(
-    state: DialogueState, retainFrom: number, requestId: string, selection: ModelSelection, signal: AbortSignal,
-  ): Promise<DialogueState> {
-    this.ensureActive(state, requestId, signal);
-    const {archived, batches} = compactionInput(state.history.slice(0, retainFrom));
-    let summary = state.summary;
-    for (const text of batches) {
-      try {
-        summary = (await this.abortable(this.deps.engine.summarize({
-          ...selection, text, ...(summary ? {summary} : {}), signal,
-        }), signal)).trim();
-        if (!summary || Buffer.byteLength(summary) > SUMMARY_BYTES) throw new Error("Invalid summary");
-      } catch (error) {
-        if (signal.aborted || error instanceof ModelSelectionError) throw error;
-        throw new AttachmentError("Не удалось обновить сводку диалога. История и материалы сохранены. Повторите задание позже.");
-      }
-      this.ensureActive(state, requestId, signal);
-    }
-    // Preserve pending files and the request's cleanup record across the model call.
-    const current = this.deps.store.get(state);
-    if (summary) current.summary = summary;
-    current.history = current.history.slice(retainFrom);
-    if (current.latestTask) current.latestTask.historyIndex = current.history.length;
-    delete current.contextPressure;
-    const retired = new Set(current.retiredThreadIds);
-    if (current.threadId) retired.add(current.threadId);
-    if (current.request?.threadId) {
-      retired.add(current.request.threadId);
-      delete current.request.threadId;
-    }
-    if (retired.size) current.retiredThreadIds = [...retired];
-    delete current.threadId;
-    this.deps.store.putCompacted(current, archived);
-    await this.cleanRetiredThreads(current);
-    return this.deps.store.get(state);
   }
   private async cleanRetiredThreads(address: DialogueAddress): Promise<void> {
     for (const id of this.deps.store.get(address).retiredThreadIds ?? []) {
@@ -944,8 +869,7 @@ export class BotController implements Bot {
     const retry = this.rememberAttachmentRetry(state);
     if (request.repeat) this.hideFiles(state, [...fileIds, ...imageIds]);
     else delete state.latestTask;
-    if (threadId) {
-      if (!request.repeat) delete state.threadId;
+    if (threadId && threadId !== state.threadId) {
       this.retireThread(state, threadId);
     }
     delete state.request;
@@ -1324,7 +1248,6 @@ export class BotController implements Bot {
     delete state.retiredThreadIds;
     delete state.lastResponse;
     delete state.summary;
-    delete state.contextPressure;
     state.history = [];
     delete state.pending;
     state.delivery = {

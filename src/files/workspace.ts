@@ -157,13 +157,6 @@ export class IsolatedWorkspace {
     }
     return {bytes:Buffer.concat(chunks,size),name,mime};
   }
-  async addImage(file:GeneratedFile,signal:AbortSignal):Promise<string>{
-    await this.ensure(signal);
-    const path='/work/'+randomUUID()+'.png';
-    const result=await this.docker(['exec','-i',this.name,'/usr/local/bin/python','-I','-c','import sys; open(sys.argv[1],"wb").write(sys.stdin.buffer.read())',path],signal,file.bytes.length,file.bytes);
-    if(result.code)throw new ResponseFileError(unavailable);
-    return path;
-  }
   async close():Promise<void> {
     this.closed=true;
     await this.ready?.catch(()=>{});

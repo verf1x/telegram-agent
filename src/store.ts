@@ -6,9 +6,9 @@ import type { StatementSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DirectoryPayloads, isUnavailablePayload, MaterialStorageError, workPrefix } from "./files/payloads.ts";
-import type { ArchivedMaterial } from "./dialogue-context.ts";
 import type {
   AttachmentRef,
+  PreparedAttachment,
   DialogueAddress,
   ConversationMessage,
   ModelSelection,
@@ -40,7 +40,6 @@ export interface DialogueState extends DialogueAddress {
   retiredThreadIds?: string[];
   history: ConversationMessage[];
   summary?: string;
-  contextPressure?: boolean;
   latestTask?: {
     sources: TaskSource[];
     historyIndex: number;
@@ -510,7 +509,7 @@ export class SqliteStore {
       .run(state.userId, state.topicId ?? 0, JSON.stringify(state), ...dialogueMetadata(state));
     this.notifyWork();
   }
-  putCompacted(state: DialogueState, archived: ArchivedMaterial[]): void {
+  putCompacted(state: DialogueState, archived: Array<{id:string; name:string; attachment:PreparedAttachment}>): void {
     this.fileTransaction(state, write => {
       for (const {id, name, attachment} of archived) {
         const bytes = Buffer.from(JSON.stringify(attachment));
@@ -582,10 +581,10 @@ export class SqliteStore {
     const request = this.get(address).request;
     if (!request || request.id !== requestId || request.stopped || request.revoked)
       throw new StoredFileUnavailableError();
-    const ids = new Set(visible.filter(file => !file.prepared).map(file => file.id));
-    const files = (this.db.prepare(`SELECT id,name,size,file_key FROM dialogue_files
-      WHERE user_id=? AND topic_id=? AND prepared=0`).all(userId, topicId) as
-      Array<{id:string; name:string; size:number; file_key:string}>).filter(file => ids.has(file.id));
+    const ids = new Set(visible.map(file => file.id));
+    const files = (this.db.prepare(`SELECT id,name,size,file_key,prepared FROM dialogue_files
+      WHERE user_id=? AND topic_id=?`).all(userId, topicId) as
+      Array<{id:string; name:string; size:number; file_key:string; prepared:number}>).filter(file => ids.has(file.id));
     if (ids.size !== files.length) throw new StoredFileUnavailableError();
     const row = this.db.prepare("SELECT id FROM workspaces WHERE user_id=? AND topic_id=?")
       .get(userId, topicId) as {id:string} | undefined;

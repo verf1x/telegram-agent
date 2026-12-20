@@ -4,7 +4,7 @@ import {crc32} from 'node:zlib';
 import {existsSync,readFileSync,unlinkSync,writeFileSync} from 'node:fs';
 const memory=process.env.CODEX_HOME+'/fake-memory';
 const catalogError=process.env.CODEX_HOME+'/fake-catalog-error';
-let toolTurn,threadParams,threadMethod,fileScenario,fileStep=0,modelInstructions,inspectMaterial;
+let toolTurn,threadParams,threadMethod,fileScenario,modelInstructions;
 const instructions=process.env.CODEX_HOME+'/fake-instructions';
 const stoppedMemory=process.env.CODEX_HOME+'/fake-stopped-memory';
 const legacyHistory=process.env.CODEX_HOME+'/fake-legacy-history';
@@ -14,14 +14,10 @@ const paddedPng=size=>{const png=readFileSync(new URL('./attachments/tiny.png',i
 const dimensions=(width,height)=>{const png=readFileSync(new URL('./attachments/tiny.png',import.meta.url));png.writeUInt32BE(width,16);png.writeUInt32BE(height,20);png.writeUInt32BE(crc32(png.subarray(12,29)),29);return png;};
 readline.createInterface({input:process.stdin}).on('line',line=>{
  const x=JSON.parse(line);
- if(inspectMaterial&&x.id===998&&(x.result||x.error)){
-  send({method:'turn/completed',params:{threadId:toolTurn,turn:{id:'turn-1',status:'completed',items:[{id:'a',type:'agentMessage',phase:'final_answer',text:JSON.stringify(x.result??x.error)}]}}});return;
- }
  if(fileScenario&&x.id===999&&(x.result||x.error)){
-  if(fileStep++===0){send({id:999,method:'item/tool/call',params:{threadId:toolTurn,turnId:'turn-1',callId:'export-1',tool:'export_files',arguments:{files:fileScenario==='stream'?Array.from({length:12},(_,i)=>({path:'/work/'+i+'.csv',name:i+'.csv',mime:'text/csv'})):[...(fileScenario==='missing-first'?[{path:'/work/missing.csv',name:'missing.csv',mime:'text/csv'}]:[]),{path:'/work/result.csv',name:'result.csv',mime:'text/csv'},...(fileScenario==='partial'?[{path:'/work/missing.csv',name:'missing.csv',mime:'text/csv'}]:[])]}}});return;}
   send({method:'turn/completed',params:{threadId:toolTurn,turn:{id:'turn-1',status:fileScenario==='partial'?'failed':'completed',items:[{id:'a',type:'agentMessage',phase:'final_answer',text:'Created CSV'}]}}});return;
  }
- if(x.id===999&&(x.result||x.error)){send({method:'turn/completed',params:{threadId:toolTurn,turn:{id:'turn-1',status:'completed',items:[{id:'a',type:'agentMessage',phase:'final_answer',text:x.result?.contentItems[0].text??'Tool denied'}]}}});return;} if(x.id===undefined)return;
+ if(x.id===undefined)return;
  if(x.method==='initialize')send({id:x.id,result:{}});
  else if(x.method==='model/list'&&existsSync(catalogError)){
   unlinkSync(catalogError);send({id:x.id,error:{code:-32603,message:'PRIVATE'}});
@@ -29,6 +25,10 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
  else if(x.method==='model/list')send({id:x.id,result:{data:[{model:'gpt-6.2-sol',displayName:'GPT-6.2-Sol',supportedReasoningEfforts:[{reasoningEffort:'low'},{reasoningEffort:'medium'}],defaultReasoningEffort:'low',inputModalities:['text','image']},{model:'gpt-6.1-sol',displayName:'Sol',supportedReasoningEfforts:[{reasoningEffort:'medium'}],defaultReasoningEffort:'low',inputModalities:['text','image']},{model:'text-only',displayName:'Text Only',supportedReasoningEfforts:[{reasoningEffort:'medium'}],defaultReasoningEffort:'medium',inputModalities:['text']}],nextCursor:null}});
  else if(x.method==='account/read')send({id:x.id,result:{account:{type:'chatgpt'}}});
  else if(x.method==='thread/start'||x.method==='thread/resume'){
+  const reject=process.env.CODEX_HOME+'/reject-resume';
+  if(x.method==='thread/resume' && existsSync(reject)){
+    unlinkSync(reject);send({id:x.id,error:{code:-32603,message:'PRIVATE'}});return;
+  }
   threadParams=x.params;threadMethod=x.method;
   // Native resume retains the original model-visible instructions even when
   // developerInstructions is supplied again in the resume request.
@@ -74,10 +74,13 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
    const summary=JSON.stringify({data,dynamicTools:threadParams.dynamicTools,permissions:threadParams.permissions});
    send({method:'turn/completed',params:{threadId:x.params.threadId,turn:{id:'turn-1',status:'completed',items:[{id:'a',type:'agentMessage',phase:'final_answer',text:summary}]}}});return;
   }
-  const material=x.params.input.find(item=>item.text?.startsWith('read-material:'));
-  if(material){
-   toolTurn=x.params.threadId;inspectMaterial=true;
-   send({id:998,method:'item/tool/call',params:{threadId:toolTurn,turnId:'turn-1',callId:'material-1',tool:'dialogue_materials',arguments:{id:material.text.slice('read-material:'.length)}}});return;
+  if(text==='search'){
+    const threadId=x.params.threadId;
+    const params={threadId,turnId:'turn-1',item:{type:'webSearch',id:'s'}};
+    send({method:'item/started',params});
+    send({method:'item/completed',params});
+    const text=['[Data](https://example.org)','','| x |','|---|','| $x^2$ |','','```js','x*x','```'].join('\n');
+    send({method:'turn/completed',params:{threadId,turn:{id:'turn-1',status:'completed',items:[{id:'a',type:'agentMessage',phase:'final_answer',text}]}}});return;
   }
   if(text==='stream:complete'){
    const event=(method,details)=>send({method,params:{threadId:x.params.threadId,turnId:'turn-1',...details}});
@@ -110,7 +113,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
   }
   if(text.startsWith('files:')){
    fileScenario=text.slice(6);toolTurn=x.params.threadId;
-   send({id:999,method:'item/tool/call',params:{threadId:toolTurn,turnId:'turn-1',callId:'workspace-1',tool:fileScenario==='legacy'?'isolated_compute':'isolated_workspace',arguments:fileScenario==='stream'?{command:"touch /work/draft.csv /work/{0..11}.csv && truncate -s 51M /work/0.csv"}:fileScenario==='legacy'?{code:JSON.stringify({command:"printf 'a,b\\n1,2' > /work/result.csv"})}:{command:"printf 'a,b\\n1,2' > /work/result.csv"}}});return;
+   send({id:999,method:'item/tool/call',params:{threadId:toolTurn,turnId:'turn-1',callId:'export-1',tool:'export_files',arguments:{files:fileScenario==='stream'?Array.from({length:12},(_,i)=>({path:'/work/'+i+'.csv',name:i+'.csv',mime:'text/csv'})):[...(fileScenario==='missing-first'?[{path:'/work/missing.csv',name:'missing.csv',mime:'text/csv'}]:[]),{path:'/work/result.csv',name:'result.csv',mime:'text/csv'},...(fileScenario==='partial'?[{path:'/work/missing.csv',name:'missing.csv',mime:'text/csv'}]:[])]}}});return;
   }
   if(text.startsWith('native-image:')){
    const scenario=text.slice('native-image:'.length);
@@ -177,13 +180,6 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
    let answer='empty';try{answer=readFileSync(memory,'utf8');}catch{}
    send({method:'turn/completed',params:{threadId:x.params.threadId,turn:{id:'turn-1',status:'completed',items:[{id:'a',type:'agentMessage',phase:'final_answer',text:answer}]}}});return;
   }
-  if(text.startsWith('compute:')){
-   // codex-cli 0.167.2 routes dynamic tools through its isolated code-mode
-   // host even with the optional code_mode feature disabled.
-   if(!readFileSync(process.env.CODEX_HOME+'/config.toml','utf8').includes('code_mode_host = true')){
-    send({method:'turn/completed',params:{threadId:x.params.threadId,turn:{id:'turn-1',status:'completed',items:[{id:'a',type:'agentMessage',phase:'final_answer',text:'code-mode host is disabled'}]}}});return;
-   }
-   toolTurn=x.params.threadId;send({id:999,method:'item/tool/call',params:{threadId:toolTurn,turnId:'turn-1',callId:'call-1',tool:'isolated_compute',arguments:{code:text.slice(8)}}});return;}
   send({method:'item/completed',params:{threadId:x.params.threadId,turnId:'turn-1',item:{id:'r',type:'reasoning',text:'private'}}});
   send({method:'item/completed',params:{threadId:x.params.threadId,turnId:'turn-1',item:{id:'c',type:'agentMessage',phase:'commentary',text:'working'}}});
   send({method:'turn/completed',params:{threadId:x.params.threadId,turn:{id:'turn-1',status:'completed',items:[{id:'a',type:'agentMessage',phase:'final_answer',text:'42'}]}}});
