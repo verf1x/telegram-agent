@@ -4,7 +4,7 @@ import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from fixture import BINARY, CLEAN, FLAGS, Idle, Lab, docker
+from fixture import BINARY, CLEAN, FLAGS, PORT, Idle, Lab, docker
 from measure import Meter, available
 
 
@@ -23,16 +23,13 @@ def timings(stage, boxes, idle=None):
 
 def inspect(boxes, connected):
     for box in boxes:
-        names = sorted(
-            row.split()[-1]
-            for row in docker("top", box.cid, "-eo", "pid,comm").splitlines()[1:]
-        )
+        names = box.processes()
         assert names == ["codex", "docker-init"] + ["socat"] * connected, names
         tcp = docker("exec", box.cid, "cat", "/proc/net/tcp")
         states = [
             row.split()[3]
             for row in tcp.splitlines()[1:]
-            if row.split()[1].endswith(":22B8")
+            if row.split()[1].endswith(f":{PORT:04X}")
         ]
         assert "0A" in states and states.count("01") == int(connected), states
         assert bool(box.relay and box.relay.poll() is None) == connected
@@ -59,6 +56,7 @@ def scale(lab):
             with Meter(lab, "detach"):
                 for box in lab.boxes:
                     idle.release(box)
+                    assert box.cid
             inspect(lab.boxes, False)
             pause(lab, "detached")
             timings("reconnect", lab.boxes, idle)
@@ -80,6 +78,7 @@ def compare(lab):
             timings("refill", [box])
         with Idle(2) as idle:
             idle.release(box)
+            assert box.cid
             time.sleep(0.25)
             timings("reuse", [box], idle)
             with Meter(lab, "timeout"):
@@ -163,6 +162,7 @@ PYTHON""",
             timings("beside", [short])
             assert marker.exists()
             idle.release(short)
+            assert short.cid
             with Meter(lab, "pressure"):
                 idle.pressure()
             assert not short.cid and heavy.cid and marker.exists()

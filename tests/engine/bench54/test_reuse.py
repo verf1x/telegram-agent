@@ -48,3 +48,14 @@ class Reuse(unittest.TestCase):
             result = box.turn(command("hostname"), drop)
             self.assertIn("exec-server transport disconnected", result)
             self.assertFalse((lab.root / "fallback").exists())
+
+    def test_background_process_disqualifies_reuse(self):
+        from fixture import Idle, docker
+
+        with Lab() as lab, Idle(30) as idle:
+            box = lab.box()
+            box.run()
+            docker("exec", "-d", box.cid, "sleep", "60")
+            idle.release(box)
+            self.assertIsNone(box.cid)
+            self.assertEqual((box.work / "result").read_text(), "x")

@@ -23,6 +23,7 @@ ENV = {
     "DOCKER_CONFIG": str(Path.cwd() / "node_modules" / "empty54"),
 }
 IMAGE = "verfix-files:1"
+PORT = 8888
 FLAGS = [
     "--rm",
     "--pull=never",
@@ -105,7 +106,7 @@ class Bridge(socketserver.StreamRequestHandler):
         if box.key not in header or not box.cid:
             return
         with sp.Popen(
-            ["docker", "exec", "-i", box.cid, "socat", "-", "TCP:127.0.0.1:8888"],
+            ["docker", "exec", "-i", box.cid, "socat", "-", f"TCP:127.0.0.1:{PORT}"],
             env=ENV,
             stdin=sp.PIPE,
             stdout=sp.PIPE,
@@ -221,7 +222,7 @@ wire_api = "responses"
             "/codex",
             "exec-server",
             "--listen",
-            "ws://127.0.0.1:8888",
+            f"ws://127.0.0.1:{PORT}",
         )
 
         self.lab.ids.add(self.cid)
@@ -336,6 +337,12 @@ echo PASS""")
                 self.relay.wait(5)
                 self.relay = None
 
+    def processes(self):
+        return sorted(
+            row.split()[-1]
+            for row in docker("top", self.cid, "-eo", "pid,comm").splitlines()[1:]
+        )
+
     def destroy(self):
         if self.cid:
             docker("rm", "-f", self.cid)
@@ -374,6 +381,13 @@ class Idle:
 
     def release(self, box):
         box.disconnect()
+        try:
+            clean = box.processes() == ["codex", "docker-init"]
+        except sp.CalledProcessError:
+            clean = False
+        if not clean:
+            box.destroy()
+            return
         with self.lock:
             self.pending[box] = time.monotonic() + self.seconds
             self.schedule()
