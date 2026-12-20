@@ -1,3 +1,4 @@
+import {homedir} from 'node:os';
 import { spawn } from 'node:child_process';
 import { chmod, lstat, mkdir, open, realpath } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -73,9 +74,13 @@ async function main(): Promise<void> {
       return join(await realpath(dirname(initial.databasePath)), basename(initial.databasePath));
     });
     unlockDatabase = await instanceLock(database + '.db.lock',onSignal,'DATABASE_PATH');
+    const binary=process.env.VERFIX_CODEX_BINARY ?? join(homedir(),
+      '.local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex');
+    const execBinary=await realpath(binary);
+    engine = new CodexEngine({runtimeDir:initial.runtimeDir,codexCommand:execBinary,execBinary});
+    await engine.recover();
     store = openLocalStore(database);
     await chmod(database,0o600);
-    engine = new CodexEngine({runtimeDir:initial.runtimeDir});
     const telegram = new TelegramApi(initial.botToken);
     await telegram.requireTopics(stop.signal);
     const attachments = new SandboxedAttachmentReader();

@@ -6,7 +6,7 @@ import {randomUUID} from 'node:crypto';
 import type {DialogueFile,GeneratedFile,ModelRequest} from '../contracts.ts';
 import {RESPONSE_FILE_LIMITS,ResponseFileError} from '../contracts.ts';
 import {materialName} from './payloads.ts';
-import {startEgress} from './egress.ts';
+import {startEgress,startPublicTcp} from './egress.ts';
 
 const unavailable='Изолированная среда документов недоступна. Попросите владельца проверить Docker и образ verfix-files:1.';
 const exporter=String.raw`
@@ -36,12 +36,24 @@ finally: os.close(fd)
 export class IsolatedWorkspace {
   private readonly name='verfix-files-'+randomUUID();
   private socketDirectory?:string;
-  private egressClose?:()=>Promise<void>;
+  private listeners:Array<()=>Promise<void>>=[];
+  async listen(){
+    const dir=this.socketDirectory!;
+    this.listeners.push(await startEgress(join(dir,'egress.sock')));
+    if(this.native)this.listeners.push(await startPublicTcp(join(dir,'public.sock')));
+  }
+  async disconnect(){
+    await Promise.all(this.listeners.splice(0).map(close=>close()));
+  }
   private ready?:Promise<void>;
   private closed=false;
   readonly materials:Array<DialogueFile & {path?:string}>;
   private readonly mounts:ModelRequest['workspace'];
-  constructor(files:DialogueFile[],mounts?:ModelRequest['workspace']) {
+  private native:{binary:string;label:string}|undefined;
+  private baseline='';
+  get container(){return this.name;}
+  constructor(files:DialogueFile[],mounts?:ModelRequest['workspace'],native?:{binary:string;label:string}) {
+    this.native=native;
     this.materials=files.map(file=>file.prepared?file:{...file,path:'/work/materials/'+materialName(file)});
     this.mounts=mounts;
   }
@@ -75,11 +87,30 @@ export class IsolatedWorkspace {
     // AF_UNIX paths are limited to 107 bytes, independent of runtime path.
     // Only the socket lives here; document bytes stay under the dialogue root.
     this.socketDirectory=await mkdtemp(join(tmpdir(),'vfx-'));
-    const socket=join(this.socketDirectory,'egress.sock');this.egressClose=await startEgress(socket);
-    const result=await this.docker(['run','--detach','--pull=never','--name',this.name,'--label','verfix.workspace=true','--rm','--network','none','--read-only','--cap-drop=ALL','--security-opt=no-new-privileges',...storage,'--memory=1g','--memory-swap=1g','--cpus=1','--pids-limit=128','--ulimit','nofile=256:256','--tmpfs','/tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777','--mount',`type=bind,src=${socket},dst=/run/egress.sock,readonly`,'verfix-files:1'],signal);
+    await this.listen();
+    const socket=join(this.socketDirectory,'egress.sock');
+    const native=this.native;
+    const extra=native?['--init','--label',native.label,'--mount',`type=bind,src=${native.binary},dst=/codex,readonly`,'--entrypoint','/codex']:[];
+    const command=native?['exec-server','--listen','ws://127.0.0.1:8888']:[];
+    const result=await this.docker(['run','--detach','--pull=never','--name',this.name,'--label','verfix.workspace=true','--rm','--network','none','--read-only','--cap-drop=ALL','--security-opt=no-new-privileges',...storage,'--memory=1g','--memory-swap=1g','--cpus=1','--pids-limit=128','--ulimit','nofile=256:256','--tmpfs','/tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777','--mount',native?`type=bind,src=${this.socketDirectory},dst=/run/verfix,readonly`:`type=bind,src=${socket},dst=/run/egress.sock,readonly`,...extra,process.env.VERFIX_FILES_IMAGE??'verfix-files:1',...command],undefined);
     if(result.code)throw new ResponseFileError(unavailable);
   }
   private async ensure(signal:AbortSignal){this.ready??=this.start(signal);await this.ready;if(this.closed||signal.aborted)throw new Error('Workspace closed');}
+  private async processes(){
+    const result=await this.docker(['top',this.name,'-eo','pid,ppid,comm'],undefined);
+    if(result.code)return '';
+    const rows=result.bytes.toString().trim().split('\n').slice(1);
+    if(rows.length!==2 || !rows[0]?.endsWith(' docker-init') || !rows[1]?.endsWith(' codex'))return '';
+    return rows.join('\n');
+  }
+  async open(signal:AbortSignal){
+    await this.ensure(signal);
+    this.baseline=await this.processes();
+    if(!this.baseline)throw new ResponseFileError(unavailable);
+  }
+  async clean(){
+    return !this.closed && !!this.baseline && await this.processes().catch(()=>'')===this.baseline;
+  }
   async run(command:string,signal:AbortSignal):Promise<{code:number;output:string}> {
     if(typeof command!=='string'||Buffer.byteLength(command)>65536)throw new ResponseFileError('Команда слишком большая.');
     await this.ensure(signal);
@@ -103,6 +134,14 @@ export class IsolatedWorkspace {
   async close():Promise<void> {
     this.closed=true;
     await this.ready?.catch(()=>{});
-    if(this.socketDirectory){await this.egressClose?.();await this.docker(['rm','--force',this.name],undefined).catch(()=>{});await rm(this.socketDirectory,{recursive:true,force:true});}
+    if(!this.socketDirectory)return;
+    await this.disconnect();
+    try {
+      const removed=await this.docker(['rm','--force',this.name],undefined);
+      if(removed.code){
+        const left=await this.docker(['ps','-aq','--filter','name=^/'+this.name+'$'],undefined);
+        if(left.code || left.bytes.length)throw new ResponseFileError(unavailable);
+      }
+    } finally {await rm(this.socketDirectory,{recursive:true,force:true});}
   }
 }

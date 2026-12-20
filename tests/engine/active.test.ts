@@ -1,0 +1,116 @@
+import {execFileSync} from 'node:child_process';
+import {setTimeout as delay} from 'node:timers/promises';
+import {existsSync} from 'node:fs';
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {createServer} from 'node:http';
+import {randomUUID} from 'node:crypto';
+import {join,resolve} from 'node:path';
+import {mkdtempSync,mkdirSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
+import {CodexEngine} from '../../src/codex/engine.ts';
+
+const binary=process.env.VERFIX_TEST_EXEC;
+test('real app-server resumes only inside Docker with synthetic credentials',{skip:!binary},async()=>{
+  const root=mkdtempSync(resolve('node_modules/native-'));
+  const work=join(root,'work'), originals=join(root,'originals');
+  mkdirSync(join(work,'materials'),{recursive:true});
+  mkdirSync(originals);
+  const old=process.env.HOME;
+  process.env.HOME=root;
+  mkdirSync(join(root,'.codex'));
+  writeFileSync(join(root,'.codex/auth.json'),JSON.stringify({auth_mode:'chatgpt',tokens:{access_token:'synthetic'}}));
+  let pending='',output='',extra='',mode='normal';
+  const cancel=new AbortController();
+  const running=(id:string)=>execFileSync('docker',['ps','-q','--filter','id='+id]).length>0;
+  const server=createServer(async(req,res)=>{
+    let body='';
+    for await(const chunk of req)body+=chunk;
+    const data=JSON.parse(body);
+    const result=data.input.find((x:any)=>x.type==='function_call_output' && x.call_id===pending);
+    if(result){
+      output=result.output;
+      if(mode==='drop'){
+        const id=readFileSync(join(work,'result'),'utf8').trim().split('\n').at(-1)!;
+        assert.match(id,/^[a-f0-9]{12}$/);
+        execFileSync('docker',['rm','-f',id]);
+        const item={type:'function_call',name:'exec_command',call_id:randomUUID(),
+          arguments:JSON.stringify({cmd:`touch ${root}/fallback`})};
+        res.writeHead(200,{'Content-Type':'text/event-stream'});
+        res.end('event: response.output_item.done\ndata: '+JSON.stringify({type:'response.output_item.done',item})+'\n\n');
+        return;
+      }
+      if(mode==='stop'){cancel.abort();return res.end();}
+    }
+    const item=result?{type:'message',role:'assistant',phase:'final_answer',content:[{type:'output_text',text:'OK'}]}:
+      {type:'function_call',name:'exec_command',call_id:pending=randomUUID(),arguments:JSON.stringify({
+        cmd:`set -e; test -f /.dockerenv; test ! -e ${root}/.codex/auth.json; test ! -e /var/run/docker.sock; test ! -e "$HOME/.codex/auth.json"; test ! -e /run/docker.sock; test ! -w /work/materials; hostname >> /work/result; ${extra} echo PASS`
+      })};
+    res.writeHead(200,{'Content-Type':'text/event-stream'});
+    for(const event of [{type:'response.created',response:{id:'resp_1'}},{type:'response.output_item.done',item},
+      {type:'response.completed',response:{id:'resp_1',output:[item]}}])
+      res.write('event: '+event.type+'\ndata: '+JSON.stringify(event)+'\n\n');
+    res.end();
+  });
+  await new Promise<void>(ok=>server.listen(0,'127.0.0.1',ok));
+  const port=(server.address() as {port:number}).port;
+  const command=join(root,'wrapper');
+  writeFileSync(command,`#!/bin/sh
+exec "${binary}" "$@" -c 'model_provider="fixture"' -c 'model_providers.fixture={name="Fixture",base_url="http://127.0.0.1:${port}/v1",wire_api="responses"}'
+`,{mode:0o700});
+  const engine=new CodexEngine({runtimeDir:root,codexCommand:command,execBinary:binary});
+  try {
+    const request={userId:1,model:'gpt-5.5',effort:'medium',text:'test',onThread:()=>{},
+      workspace:()=>({work,originals}),signal:new AbortController().signal};
+    const start=performance.now();
+    const first=await engine.run(request);
+    const cold=performance.now()-start;
+    assert.match(output,/PASS/);
+    output='';pending='';
+    const resume=()=>engine.run({...request,threadId:first.threadId});
+    const again=performance.now();
+    await resume();
+    console.log('Cold and resumed (ms)',Math.round(cold),Math.round(performance.now()-again));
+    assert.match(output,/PASS/);
+    const names=readFileSync(join(work,'result'),'utf8').trim().split('\n');
+    assert.equal(names.length,2);
+    assert.equal(names[0],names[1]);
+    const cid=names[0]!;
+    assert.match(cid,/^[a-f0-9]{12}$/);
+    const top=execFileSync('docker',['top',cid,'-eo','pid,comm'],{encoding:'utf8'});
+    assert.deepEqual(top.trim().split('\n').slice(1).map(row=>row.trim().split(/\s+/)[1]),['docker-init','codex']);
+    if(process.env.VERFIX_TEST_PUBLIC){
+      pending='';output='';
+      extra=`python -I -c 'import socket
+s=socket.create_connection(("127.0.0.1",1080),5)
+s.sendall(bytes([5,1,0,5,1,0,3,10])+b"github.com"+bytes([0,22]))
+f=s.makefile("rb")
+assert f.read(12)==bytes([5,0,5,0,0,1,0,0,0,0,0,0])
+assert f.readline().startswith(b"SSH-")';`;
+      await resume();
+      assert.match(output,/PASS/);
+    }
+    if(process.env.VERFIX_MEASURE_IDLE){
+      const full=execFileSync('docker',['inspect','-f','{{.Id}}',cid],{encoding:'utf8'}).trim();
+      const group='/sys/fs/cgroup/system.slice/docker-'+full+'.scope';
+      const cpu=()=>Number(readFileSync(join(group,'cpu.stat'),'utf8').split(/\s+/)[1]);
+      const before=cpu();
+      await delay(5000);
+      console.log('Idle 5s, bytes and CPU us',readFileSync(join(group,'memory.current'),'utf8').trim(),cpu()-before);
+    }
+    pending='';extra='';mode='drop';
+    await assert.rejects(resume());
+    assert.ok(!running(cid));
+    assert.ok(!existsSync(join(root,'fallback')));
+    pending='';mode='stop';
+    await assert.rejects(engine.run({...request,signal:cancel.signal}));
+    assert.ok(cancel.signal.aborted);
+    const last=readFileSync(join(work,'result'),'utf8').trim().split('\n').at(-1)!;
+    assert.ok(!running(last));
+    await engine.deleteThread(first.threadId);
+  } finally {
+    await engine.close();
+    server.close();
+    process.env.HOME=old;
+    rmSync(root,{recursive:true,force:true});
+  }
+});

@@ -118,8 +118,11 @@ export class DirectoryPayloads {
     if (mount && !mount.isDirectory()) throw new MaterialStorageError();
     if (!mount) mkdirSync(target, {mode:0o700});
     const originals = this.folder(".view-", id);
-    rmSync(originals, {recursive:true, force:true});
-    mkdirSync(originals, {mode:0o700});
+    // Keep the mounted directory inode when a dialogue resumes.
+    const view = lstatSync(originals, {throwIfNoEntry:false});
+    if (view && !view.isDirectory()) throw new MaterialStorageError();
+    if (!view) mkdirSync(originals, {mode:0o700});
+    else for (const name of readdirSync(originals)) unlinkSync(join(originals, name));
     for (const file of files) {
       const path = this.path(file.file_key);
       const info = lstatSync(path);

@@ -260,6 +260,7 @@ export interface ModelResponse {
 }
 
 export interface ModelEngine {
+  restrict?(allowed:readonly number[]):Promise<void>;
   run(request: ModelRequest): Promise<ModelResponse>;
   restoreStoppedThread?(threadId: string, requestId: string, address: DialogueAddress): Promise<boolean>;
   summarize(request: SummaryRequest): Promise<string>;

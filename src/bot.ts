@@ -1489,6 +1489,8 @@ export class BotController implements Bot {
     }
   }
   private reloaded(snapshot: ConfigSnapshot): void {
+    const allowed = snapshot.valid ? [snapshot.config.ownerId,...snapshot.config.allowedUserIds] : [];
+    void this.deps.engine.restrict?.(allowed).catch(() => console.error("Docker cleanup failed"));
     if (!snapshot.valid) {
       for (const controller of this.topicTitles.values()) controller.abort();
       for (const [id, controller] of this.controllers) {

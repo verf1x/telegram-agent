@@ -1,6 +1,6 @@
 FROM python:3.12-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    bash curl git socat libreoffice-writer libreoffice-calc libreoffice-impress \
+    bash curl git socat chromium-headless-shell libreoffice-writer libreoffice-calc libreoffice-impress \
     fonts-dejavu-core poppler-utils && rm -rf /var/lib/apt/lists/*
 RUN pip install --no-cache-dir python-docx openpyxl python-pptx reportlab pypdf \
     pillow matplotlib numpy sympy requests

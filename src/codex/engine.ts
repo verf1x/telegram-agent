@@ -17,13 +17,15 @@ import {
   isUserFacingRequestError,
 } from '../contracts.ts';
 import { compute } from '../compute/compute.ts';
+import {ActiveWorkspaces} from '../files/active.ts';
+import {connectEnvironment} from './bridge.ts';
 import { Rpc } from './rpc.ts';
 import { IsolatedWorkspace } from '../files/workspace.ts';
 import { nativePng } from './images.ts';
 import { SandboxedAttachmentReader } from '../attachments/reader.ts';
 import { recentHistoryStart, SUMMARY_BYTES } from '../dialogue-context.ts';
 
-export interface CodexEngineOptions {runtimeDir:string;pythonPath?:string;codexCommand?:string;}
+export interface CodexEngineOptions {runtimeDir:string;pythonPath?:string;codexCommand?:string;execBinary?:string;}
 type UserInput = {type:'text';text:string;text_elements:[]} | {type:'image';url:string};
 interface ThreadCheckpoint extends DialogueAddress {
   nativeId: string;
@@ -164,14 +166,20 @@ function finalAgentText(item: {type?: string; phase?: string | null; text?: stri
 }
 
 export class CodexEngine implements ModelEngine {
+  private pool:ActiveWorkspaces|undefined;
+  async recover(){await this.pool?.recover();}
+  async restrict(allowed:readonly number[]){
+    for(const job of this.active.values())if(!allowed.includes(job.user))job.abort.abort();
+    await this.pool?.restrict(allowed);
+  }
   private root:string;
   private command:string;
   private pythonPath:string;
   private workers=new Set<Rpc>();
-  private active=new Map<string,{abort:AbortController;done:Promise<void>}>();
+  private active=new Map<string,{user:number;abort:AbortController;done:Promise<void>}>();
   private closed=false;
   private cleanup?:Promise<void>;
-  constructor(options:CodexEngineOptions){this.root=resolve(options.runtimeDir,'codex');this.command=options.codexCommand??'codex';this.pythonPath=options.pythonPath??resolve('.venv/bin/python');}
+  constructor(options:CodexEngineOptions){this.root=resolve(options.runtimeDir,'codex');if(options.execBinary)this.pool=new ActiveWorkspaces(this.root,options.execBinary);this.command=options.codexCommand??'codex';this.pythonPath=options.pythonPath??resolve('.venv/bin/python');}
   private async cleanWorkspaces() {
     await rm(join(this.root,'summaries'),{recursive:true,force:true});
     let entries;
@@ -180,7 +188,7 @@ export class CodexEngine implements ModelEngine {
     for(const entry of entries)if(entry.isDirectory()&&/^[0-9a-f-]{36}$/.test(entry.name))
       await rm(join(this.root,'dialogs',entry.name,'workspaces'),{recursive:true,force:true});
   }
-  private async worker(dir:string,signal?:AbortSignal,textOnly=false){
+  private async worker(dir:string,signal?:AbortSignal,textOnly=false,remote=false){
     // The runtime flock admits one bot instance. Collect document staging left
     // by a killed previous process before accepting any new model work.
     this.cleanup??=this.cleanWorkspaces();await this.cleanup;
@@ -198,7 +206,7 @@ export class CodexEngine implements ModelEngine {
     // Current models route function calls through the isolated code-mode host;
     // disabling that host disables even our external dynamic tool. Native tools
     // are disabled individually except native image generation; filesystem grants remain minimal.
-    await writeFile(join(home,'config.toml'),`approval_policy = "never"\ndefault_permissions = "bot"\nweb_search = "${textOnly?'disabled':'live'}"\n[features]\nshell_tool = false\nview_image = false\napps = false\nplugins = false\nhooks = false\ncomputer_use = false\nin_app_browser = false\nimage_generation = ${!textOnly}\nomit_app_server_notification_media = false\nmulti_agent = false\nmemories = false\ncode_mode = false\ncode_mode_host = true\nbrowser_use = false\nbrowser_use_external = false\nbrowser_use_full_cdp_access = false\nrequest_permissions_tool = false\nskill_search = false\nskill_mcp_dependency_install = false\nskip_host_skill_discovery = true\nshell_snapshot = false\ngoals = false\nsleep_tool = false\n[permissions.bot.filesystem]\n":minimal" = "read"\n${JSON.stringify(cwd)} = "read"\n[permissions.bot.network]\nenabled = false\n`,{mode:0o600});
+    await writeFile(join(home,'config.toml'),`approval_policy = "never"\ndefault_permissions = "bot"\nweb_search = "${textOnly?'disabled':'live'}"\n[features]\ndeferred_executor = true\nshell_tool = ${remote}\nview_image = ${remote}\napps = false\nplugins = false\nhooks = false\ncomputer_use = false\nin_app_browser = false\nimage_generation = ${!textOnly}\nomit_app_server_notification_media = false\nmulti_agent = false\nmemories = false\ncode_mode = false\ncode_mode_host = true\nbrowser_use = false\nbrowser_use_external = false\nbrowser_use_full_cdp_access = false\nrequest_permissions_tool = false\nskill_search = false\nskill_mcp_dependency_install = false\nskip_host_skill_discovery = true\nshell_snapshot = false\ngoals = false\nsleep_tool = false\n[agents]\nenabled = false\n[permissions.bot.filesystem]\n":minimal" = "read"\n${JSON.stringify(cwd)} = "read"\n[permissions.bot.network]\nenabled = false\n`,{mode:0o600});
     const env:NodeJS.ProcessEnv={PATH:process.env.PATH??'/usr/bin:/bin',HOME:dir,CODEX_HOME:home,LANG:'C.UTF-8'};
     if(this.closed||signal?.aborted)throw new Error('Codex unavailable');
     const rpc=new Rpc(this.command,cwd,env);this.workers.add(rpc);
@@ -331,12 +339,15 @@ export class CodexEngine implements ModelEngine {
     }
     const input=requestInput(request,!state);
     const abort=new AbortController();let markDone:()=>void=()=>{};
-    if(request.signal.aborted)throw new Error('Request cancelled');
-    const done=new Promise<void>(resolve=>{markDone=resolve;});this.active.set(id,{abort,done});
+    if(this.closed || request.signal.aborted)throw new Error('Request cancelled');
+    if(this.active.has(id))throw new Error('Dialog busy');
+    const done=new Promise<void>(resolve=>{markDone=resolve;});this.active.set(id,{user:request.userId,abort,done});
     const cancel=()=>abort.abort(request.signal.reason);request.signal.addEventListener('abort',cancel,{once:true});if(request.signal.aborted)cancel();
     let rpc:Rpc|undefined;
     const computations=new Set<Promise<void>>();
-    const workspace=new IsolatedWorkspace(request.files??[],request.workspace);
+    let bridge:Awaited<ReturnType<typeof connectEnvironment>>|undefined;
+    let reusable=false;
+    let workspace=new IsolatedWorkspace(request.files??[],request.workspace);
     const materials = workspace.materials;
     const reader = new SandboxedAttachmentReader({pythonPath:this.pythonPath});
     const recalled = {textBytes:0,imageBytes:0};
@@ -345,7 +356,10 @@ export class CodexEngine implements ModelEngine {
     const materializedImages=new Map<string,string>();
     let interrupt: (() => void) | undefined;
     let stopDeadline: ReturnType<typeof setTimeout> | undefined;
+    let removal:Promise<void>|undefined;
     const stopWorker=()=>{
+      removal=this.pool?.drop(id);
+      void removal?.catch(()=>{});
       if(abort.signal.reason instanceof RequestStopped && interrupt) interrupt();
       else rpc?.stop();
     };
@@ -355,7 +369,8 @@ export class CodexEngine implements ModelEngine {
       if (!state) await request.onThread(id);
       if (abort.signal.aborted) throw new Error('Request cancelled');
       await mkdir(dir,{recursive:true,mode:0o700});
-      ({rpc}=await this.worker(dir,abort.signal));const connection=rpc;
+      if(this.pool)workspace=await this.pool.acquire(id,request.userId,request.files??[],request.workspace,abort.signal);
+      ({rpc}=await this.worker(dir,abort.signal,false,!!this.pool));const connection=rpc;
       if (abort.signal.aborted) throw new Error('Request cancelled');
       // Existing selections may still be usable after being hidden from the picker.
       const catalog = await readModelCatalog(rpc, true).catch(() => {
@@ -374,7 +389,7 @@ export class CodexEngine implements ModelEngine {
       if (abort.signal.aborted) throw new Error('Request cancelled');
       const cwd=join(dir,'empty');
       const developerInstructions='Respond to the user in ordinary Markdown. Cite web sources as descriptive Markdown links to public URLs; internal citation tokens do not render in Telegram. Use the native tools.image_gen__imagegen tool for artwork, illustrations, posters and image editing. Use isolated_compute Python for numerical calculations and scientific plots, never as a substitute for native artwork. Image generation uses the current ChatGPT authorization and its model/account limits; if the native tool is unavailable, explain that limitation. Never ask for an API key or silently switch billing routes. For image editing use num_last_images_to_include for images in this conversation only; never use local reference paths. Computations use isolated_compute only. Generated PNG attachments are already delivered with your answer; do not link local paths.';
-      const fileInstructions=' For creating/editing documents use isolated_workspace with a shell command in /work; it can run programs and install packages (pip --target /work/packages) and access public HTTP(S) via the configured proxy. Available: Python, python-docx, openpyxl, python-pptx, reportlab, pypdf, matplotlib, LibreOffice, curl. Files in /work persist across tasks in this dialogue. Originals in /work/materials are read-only. Copy only files you edit into /work. Call export_files with paths under /work to attach completed files; files are persisted immediately and delivered even if later work fails. Explicit file requests require actual export, never just a local link or a different format. Preserve editable text/cells/slides and searchable PDF text; preserve supported formatting when editing uploads and explain unavoidable losses. Inspect source files when necessary. Do not draw artwork with code; use native image generation. Generated native images and scientific plots from this turn are copied to /work before workspace commands. Use dialogue_materials with {query:{name,offset}} to search the full inventory of this dialogue, including older uploads and outputs. Use {id} to bring a saved scan, image or document back into model input when a follow-up needs its contents. Pass a file ID from the inventory or transcript; use isolated_workspace for large files and for document editing. Keep file references scoped to this dialogue. Recent material metadata (quoted): '+JSON.stringify(materials.slice(-10))+'. Existing threads may expose only isolated_compute: in that case pass JSON in its code string, either {"command":"shell command"} to use the workspace or {"files":[{"path":"/work/report.pdf","name":"report.pdf","mime":"application/pdf"}]} to export. If dialogue_materials is unavailable on the current thread, pass its arguments as JSON in the isolated_compute code string. Normal Python code still uses the restricted numerical sandbox. Limits: 10 exported files per task, 50 MB each; if one fails, explain partial completion and do not silently substitute formats.';
+      const fileInstructions=(this.pool?' Use the native terminal in /work. Public TCP is available via socks5h://127.0.0.1:1080. For a headless browser use chromium-headless-shell inside Docker.':'')+' For creating/editing documents use isolated_workspace with a shell command in /work; it can run programs and install packages (pip --target /work/packages) and access public HTTP(S) via the configured proxy. Available: Python, python-docx, openpyxl, python-pptx, reportlab, pypdf, matplotlib, LibreOffice, curl. Files in /work persist across tasks in this dialogue. Originals in /work/materials are read-only. Copy only files you edit into /work. Call export_files with paths under /work to attach completed files; files are persisted immediately and delivered even if later work fails. Explicit file requests require actual export, never just a local link or a different format. Preserve editable text/cells/slides and searchable PDF text; preserve supported formatting when editing uploads and explain unavoidable losses. Inspect source files when necessary. Do not draw artwork with code; use native image generation. Generated native images and scientific plots from this turn are copied to /work before workspace commands. Use dialogue_materials with {query:{name,offset}} to search the full inventory of this dialogue, including older uploads and outputs. Use {id} to bring a saved scan, image or document back into model input when a follow-up needs its contents. Pass a file ID from the inventory or transcript; use isolated_workspace for large files and for document editing. Keep file references scoped to this dialogue. Recent material metadata (quoted): '+JSON.stringify(materials.slice(-10))+'. Existing threads may expose only isolated_compute: in that case pass JSON in its code string, either {"command":"shell command"} to use the workspace or {"files":[{"path":"/work/report.pdf","name":"report.pdf","mime":"application/pdf"}]} to export. If dialogue_materials is unavailable on the current thread, pass its arguments as JSON in the isolated_compute code string. Normal Python code still uses the restricted numerical sandbox. Limits: 10 exported files per task, 50 MB each; if one fails, explain partial completion and do not silently substitute formats.';
       const scope={model:request.model,permissions:'bot',approvalPolicy:'never',cwd,runtimeWorkspaceRoots:[cwd]};
       const thread=state?.nativeId
         ?await rpc.request('thread/resume',{...scope,threadId:state.nativeId,excludeTurns:true,developerInstructions:developerInstructions+fileInstructions})
@@ -580,7 +595,12 @@ export class CodexEngine implements ModelEngine {
         if(!turnId){events.push(f);return;}
         consume(f);
       };
-      const started=await rpc.request('turn/start',{...scope,threadId:nativeId,input,effort:request.effort,environments:[]});
+      if(this.pool)bridge=await connectEnvironment(rpc,workspace.container,abort.signal);
+      const execution=bridge?{
+        sandboxPolicy:{type:'externalSandbox',networkAccess:'enabled'},
+        environments:[{environmentId:bridge.environmentId,cwd:'/work'}],
+      }:{...scope,environments:[]};
+      const started=await rpc.request('turn/start',{...execution,threadId:nativeId,input,effort:request.effort});
       turnId=started.turn.id;
       if(typeof turnId!=='string'||!turnId)throw new Error('Missing Codex turn identifier');
       if(abort.signal.reason instanceof RequestStopped)interrupt();
@@ -597,6 +617,7 @@ export class CodexEngine implements ModelEngine {
       if(turn.status==='completed')await this.save(dir,{...checkpoint,turnId,status:'completed'});
       images.push(...[...nativeImages.values()].filter((image):image is GeneratedImage=>!!image).map((image,index)=>({...image,name:`generated-image-${index+1}.png`})));
       const incomplete = turn.status !== 'completed' || Boolean(fileError || nativeError);
+      reusable=!incomplete && rpc.alive;
       return {text:answer,threadId:id,images,fileIds,...(contextPressure ? {contextPressure:true} : {}),...(incomplete ? {incomplete:true} : {})};
     } catch (error) {
       if (!abort.signal.aborted && isUserFacingRequestError(error)) throw error;
@@ -610,7 +631,10 @@ export class CodexEngine implements ModelEngine {
       if (rpc) this.workers.delete(rpc);
       try {
         await Promise.allSettled(computations);
-        await workspace.close();
+        await bridge?.close();
+        await removal;
+        if(this.pool)await this.pool.release(id,reusable && !abort.signal.aborted);
+        else await workspace.close();
       } finally {
         this.active.delete(id);
         markDone();
@@ -680,7 +704,8 @@ export class CodexEngine implements ModelEngine {
   async deleteThread(threadId:string):Promise<void>{
     const dir=this.threadDir(threadId);const active=this.active.get(threadId);active?.abort.abort();
     await active?.done;
+    await this.pool?.drop(threadId);
     await rm(dir,{recursive:true,force:true});
   }
-  async close(){this.closed=true;for(const job of this.active.values())job.abort.abort();for(const rpc of this.workers)rpc.stop();this.workers.clear();await Promise.all([...this.active.values()].map(job=>job.done));}
+  async close(){this.closed=true;for(const job of this.active.values())job.abort.abort();for(const rpc of this.workers)rpc.stop();this.workers.clear();await Promise.all([...this.active.values()].map(job=>job.done));await this.pool?.close();}
 }
