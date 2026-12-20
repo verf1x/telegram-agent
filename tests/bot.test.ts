@@ -3008,3 +3008,192 @@ test("revoked preparation cannot block the next grant or resurrect a deleted top
   await f.bot.handleUpdate(repeatPress(f,"queue:skip:old"));
   assert.equal(f.store.findDialogue({userId:2,topicId:10}),undefined);
 });
+
+test("steer reserves one waiting task across double clicks and commits acceptance once", async t => {
+  const f=fixture(t);
+  const ack=Promise.withResolvers<"accepted">();
+  const finish=Promise.withResolvers<void>();
+  const run=f.engine.run;
+  const seen:string[]=[];
+  f.engine.run=async r=>{
+    r.onTurn?.(async input=>{seen.push(input.text);return ack.promise;});
+    await finish.promise;
+    return run(r);
+  };
+  await f.bot.handleUpdate(f.update(2,"A"));
+  await f.bot.handleUpdate(f.update(2,"B"));
+  const button=queueButton(f,"Уточнить текущее");
+  for(const topic of [11,10,10])await f.bot.handleUpdate(repeatPress(f,button,2,topic));
+  await f.bot.handleUpdate(repeatPress(f,queueButton(f,"Отменить")));
+  assert.equal(f.store.get(2,10).queue?.length,1);
+  assert.deepEqual(seen,["B"]);
+  ack.resolve("accepted");
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(f.store.get(2,10).queue,undefined);
+  finish.resolve();
+  await f.bot.drain();
+  assert.deepEqual(f.requests.map(r=>r.text),["A"]);
+  assert.match(f.store.get(2,10).history[0]!.text,/A.*B/s);
+});
+
+test("steer adds a document to the mounted view and keeps it for history", async t=>{
+  const f=fixture(t,openLocalStore);
+  f.telegram.downloadFile=async()=>Buffer.from("note");
+  const finish=Promise.withResolvers<void>();
+  let content="";
+  const run=f.engine.run;
+  f.engine.run=async r=>{
+    const mount=r.workspace!()!;
+    r.onTurn?.(async input=>{
+      const index=JSON.parse(readFileSync(join(mount.originals,"index.json"),"utf8"));
+      const file=index.find((item:any)=>item.id===input.attachments?.[0]?.originalFileId);
+      if(file)content=readFileSync(join(mount.originals,file.path.split("/").at(-1)),"utf8");
+      return "accepted";
+    });
+    await finish.promise;
+    return run(r);
+  };
+  await f.bot.handleUpdate(f.update(2,"A"));
+  await f.bot.handleUpdate(fileUpdate(f.update(2,""),"doc.txt","B"));
+  await f.bot.handleUpdate(repeatPress(f,queueButton(f,"Уточнить текущее")));
+  await new Promise(resolve=>setImmediate(resolve));
+  finish.resolve();
+  await f.bot.drain();
+  assert.equal(content,"note");
+  assert.equal(f.store.get(2,10).history[0]?.materials?.[0]?.name,"doc.txt");
+});
+
+test("late steer cannot target the next turn or duplicate a task already started", async t=>{
+  const f=fixture(t);
+  const a=Promise.withResolvers<void>(), b=Promise.withResolvers<void>(), started=Promise.withResolvers<void>();
+  const run=f.engine.run;
+  const seen:string[]=[];
+  f.engine.run=async r=>{
+    r.onTurn?.(async input=>{seen.push(input.text);return "accepted";});
+    if(r.text==="A")await a.promise;
+    if(r.text==="B"){started.resolve();await b.promise;}
+    return run(r);
+  };
+  const press=(data:string)=>f.bot.handleUpdate(repeatPress(f,data));
+  await f.bot.handleUpdate(f.update(2,"A"));
+  await f.bot.handleUpdate(f.update(2,"B"));
+  const launched=queueButton(f,"Уточнить текущее");
+  await f.bot.handleUpdate(f.update(2,"C"));
+  const waiting=queueButton(f,"Уточнить текущее");
+  a.resolve();
+  await started.promise;
+  await press(launched);
+  await press(waiting);
+  b.resolve();
+  await f.bot.drain();
+  assert.deepEqual(seen,[]);
+  assert.deepEqual(f.requests.map(r=>r.text),["A","B"]);
+  await press(queueButton(f,"Отправить отдельно"));
+  await f.bot.drain();
+  await press(waiting);
+  assert.deepEqual(f.requests.map(r=>r.text),["A","B","C"]);
+});
+
+for(const mode of ["restart","stop","disconnect"])test("steer never auto-replays after "+mode,async t=>{
+  const f=fixture(t);
+  const draft=Promise.withResolvers<number>();
+  const pending=Promise.withResolvers<"accepted">();
+  const finish=Promise.withResolvers<void>();
+  const run=f.engine.run;
+  f.telegram.sendDraft=async (_,id)=>{draft.resolve(id);};
+  const calls:string[]=[];
+  f.engine.run=async r=>{
+    if(r.text!=="A")return run(r);
+    r.onTurn?.(async input=>{
+      calls.push(input.text);
+      if(mode==="disconnect")throw new Error("transport lost");
+      return pending.promise;
+    });
+    await finish.promise;
+    return {text:"done",threadId:"first",images:[]};
+  };
+  const press=(data:string)=>f.bot.handleUpdate(repeatPress(f,data));
+  await f.bot.handleUpdate(f.update(2,"A"));
+  await f.bot.handleUpdate(f.update(2,"B"));
+  const old=queueButton(f,"Уточнить текущее");
+  await press(old);
+  await f.bot.handleUpdate(f.update(2,"C"));
+  if(mode==="restart"){
+    await f.reopen();
+    await press(queueButton(f,"Пропустить"));
+  }else if(mode==="stop"){
+    await f.bot.handleUpdate({update_id:f.update(2,"").update_id,stopped_message_generation:{
+      chat:{id:2,type:"private"},message_thread_id:10,draft_id:await draft.promise,
+    }});
+  }
+  finish.resolve();
+  await f.bot.drain();
+  pending.resolve("accepted");
+  await press(old);
+  await f.reopen();
+  await f.bot.handleUpdate(f.update(2,"/status"));
+  await f.bot.drain();
+  assert.deepEqual(calls,["B"]);
+  assert.ok(f.sent.some(m=>m.text.includes("Неизвестно, принял")));
+  assert.deepEqual(f.requests,[]);
+  const cancel=f.sent.findLast(m=>m.text.includes("Неизвестно, принял"))!.options.reply_markup.inline_keyboard.flat()
+    .find((button:any)=>button.text==="Отменить");
+  await press(cancel.callback_data);
+  await f.bot.drain();
+  assert.deepEqual(f.requests.map(r=>r.text),["C"]);
+});
+
+for (const mode of ["photo", "stop", "restart", "mismatch"]) {
+  test("Telegram steer through app-server fixture: "+mode, {timeout:8000}, async t=>{
+    const f=fixture(t,openLocalStore);
+    const {CodexEngine}=await import("../src/codex/engine.ts");
+    const previous=process.env.HOME;
+    process.env.HOME=f.dir;
+    const engine=new CodexEngine({runtimeDir:f.dir,codexCommand:join(process.cwd(),"tests/fixtures/codex.mjs")});
+    const received=Promise.withResolvers<void>();
+    const draft=Promise.withResolvers<number>();
+    f.telegram.sendDraft=async (_,id)=>{draft.resolve(id);};
+    f.telegram.downloadFile=async()=>Buffer.from("ffd8ff","hex");
+    const run=f.engine.run;
+    f.engine.run=r=>r.text==="inspect-steer" ? engine.run({...r,onProgress:event=>{
+      if(event.kind==="stage" && event.stage==="searching")received.resolve();
+    }}) : run(r);
+    try {
+      await f.bot.handleUpdate(f.update(2,"inspect-steer"));
+      const update=f.update(2,mode);
+      if(mode==="photo"){
+        delete update.message!.text;
+        update.message!.photo=[{file_id:"pic",width:1,height:1}];
+        update.message!.caption=mode;
+      }
+      await f.bot.handleUpdate(update);
+      const button=queueButton(f,"Уточнить текущее");
+      await f.bot.handleUpdate(repeatPress(f,button));
+      await f.bot.handleUpdate(repeatPress(f,button));
+      if(mode==="restart" || mode==="stop"){
+        await received.promise;
+        if(mode==="restart")await f.reopen();
+        else await f.bot.handleUpdate({update_id:f.update(2,"").update_id,stopped_message_generation:{
+          chat:{id:2,type:"private"},message_thread_id:10,draft_id:await draft.promise,
+        }});
+      }
+      await f.bot.drain();
+      const state=f.store.get(2,10);
+      assert.deepEqual(f.requests,[]);
+      if(mode==="photo"){
+        assert.equal(state.queue,undefined);
+        const params=JSON.parse(state.lastResponse!);
+        assert.equal(params.input.at(-1).url,"data:image/jpeg;base64,/9j/");
+        assert.equal(params.expectedTurnId,"turn-1");
+        assert.equal(state.history[0]?.attachments?.[0]?.photo,true);
+      }else{
+        assert.equal(state.queue?.[0]?.steer,"unknown");
+        assert.ok(f.sent.some(m=>m.text.includes("Неизвестно, принял")));
+      }
+    }finally{
+      await engine.close();
+      if(previous===undefined)delete process.env.HOME;
+      else process.env.HOME=previous;
+    }
+  });
+}

@@ -439,7 +439,8 @@ export class CodexEngine implements ModelEngine {
       const nativeImages=new Map<string,GeneratedImage|undefined>();let nativeError:ImageGenerationError|undefined;
       const calls=new Set<string>();let exporting=false;
       let finish:(x:any)=>void=()=>{},fail:(e:Error)=>void=()=>{};
-      const completed=new Promise<any>((resolve,reject)=>{finish=resolve;fail=reject;});
+      let ended=false;
+      const completed=new Promise<any>((resolve,reject)=>{finish=value=>{ended=true;resolve(value);};fail=error=>{ended=true;reject(error);};});
       // The completion promise may reject while awaiting the turn/start RPC.
       void completed.catch(()=>{});
       let interruptSent = false;
@@ -578,6 +579,16 @@ export class CodexEngine implements ModelEngine {
       if(abort.signal.reason instanceof RequestStopped)interrupt();
       for(const event of events)consume(event);
       await this.save(dir,{...checkpoint,turnId});
+      const expectedTurnId=turnId;
+      if(!ended && !abort.signal.aborted)request.onTurn?.(async clarification=>{
+        if(ended || abort.signal.aborted || !connection.alive)return 'unavailable';
+        const input=requestInput({...request,...clarification,attachments:clarification.attachments??[]},false)(
+          model.inputModalities.includes('image'));
+        try {
+          const result=await connection.request('turn/steer',{threadId:nativeId,expectedTurnId,input});
+          return result?.turnId===expectedTurnId?'accepted':'unknown';
+        } catch { return 'unknown'; }
+      });
       const turn=await completed;
       await Promise.allSettled(exportsPending);
       if(abort.signal.aborted)throw new Error('Request cancelled');

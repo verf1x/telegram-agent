@@ -28,6 +28,8 @@ export interface AttachmentTask {
 }
 
 export interface QueuedTask extends AttachmentTask {
+  targetRequestId?: string;
+  steer?: "waiting" | "sending" | "separate" | "unknown";
   noticePending?: true;
   id: string;
   sources: TaskSource[];
@@ -141,7 +143,9 @@ function parseState(value: string): DialogueState {
       (state.attachmentRetry != null && (!validAttachmentTask(state.attachmentRetry) || !state.attachmentRetry.attachments?.length ||
         !validSources(state.attachmentRetry.sources))) ||
       (state.queue != null && (!Array.isArray(state.queue) || state.queue.some(task =>
-        !task?.id || typeof task.id !== "string" || !validAttachmentTask(task) || !validSources(task.sources)))) ||
+        !task?.id || typeof task.id !== "string" || !validAttachmentTask(task) || !validSources(task.sources) ||
+        (task.targetRequestId !== undefined && typeof task.targetRequestId !== "string") ||
+        (task.steer !== undefined && !["waiting","sending","separate","unknown"].includes(task.steer))))) ||
       (state.request != null && (typeof state.request.id !== "string" || !validAttachmentTask(state.request) ||
         (state.request.phase !== undefined && !["preparing", "running", "unknown"].includes(state.request.phase)) ||
         (state.request.threadId != null && typeof state.request.threadId !== "string") ||
@@ -185,7 +189,7 @@ export function dialogueOperations(state: DialogueState): DialogueOperation[] {
   if (state.delivery) operations.push({kind: "delivery", dueAt: state.delivery.retryAt ?? 0});
   const ready = state.request
     ? state.request.phase === "preparing" && !state.request.revoked && !state.request.stopped
-    : state.queue?.length;
+    : state.queue?.length && !state.queue[0]?.steer;
   if (!operations.length && ready)
     operations.push({kind: "queue", dueAt: 0});
   return operations;
@@ -200,7 +204,7 @@ function dialogueMetadata(state: DialogueState) {
   }
   const running = state.request && state.request.phase !== "unknown" && state.request.phase !== "preparing";
   return [state.username ?? null, Number(Boolean(running || operations.some(op => op.kind !== "queue"))),
-    Number(Boolean(state.pending || state.request || state.retiredThreadIds?.length || state.queue?.some(task => task.noticePending))),
+    Number(Boolean(state.pending || state.request || state.retiredThreadIds?.length || state.queue?.some(task => task.noticePending || task.steer === "sending" || task.steer === "waiting"))),
     state.pending?.readyAt ?? null, Number(Boolean((state.request && !state.request.revoked) || state.delivery || state.queue?.length || state.pending?.readyAt || (state.pending && !state.pending.awaitingTask))),
     Number(Boolean(state.deleting?.error)), state.topicId && operations.length ? Math.min(...operations.map(op => op.dueAt)) : null,
     previewDue] as const;
@@ -702,12 +706,15 @@ export class SqliteStore {
     return this.fileTransaction(address, write => {
       const state = owner ? this.get(address) : undefined;
       const request = state?.request;
-      if (owner && (request?.id !== owner.id || request.stopped || (request.revoked && owner.kind !== "image")))
+      const queued = owner?.kind === "attachment" && request && state?.queue?.find(task =>
+        task.id === owner.id && task.targetRequestId === request.id && task.steer === "sending");
+      if (owner && (!request || (!queued && request.id !== owner.id) || request.stopped || (request.revoked && owner.kind !== "image")))
         throw new ResponseFileError("Задание больше недоступно.");
       this.insertFile(address,result,write,bytes);
       if (state && request && owner) {
         if (owner.kind === "attachment") {
-          request.savedAttachments = {...request.savedAttachments, [owner.fileId]: result.id};
+          const target = queued || request;
+          target.savedAttachments = {...target.savedAttachments, [owner.fileId]: result.id};
         } else {
           const ids = owner.kind === "image" ? (request.imageIds ??= []) : (request.fileIds ??= []);
           ids.push(result.id);

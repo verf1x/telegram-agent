@@ -54,6 +54,17 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
   send({id:x.id,result:{thread:{id:x.method==='thread/fork'?'native-fork':x.params.threadId}}});
  }
  else if(x.method==='thread/turns/list')send({id:x.id,result:{data:[{id:'turn-1'}]}});
+ else if(x.method==='turn/steer'){
+  const mode=x.params.input[0].text;
+  if(mode==='restart'||mode==='stop'){
+   send({method:'item/started',params:{threadId:'native-thread',turnId:'turn-1',item:{type:'webSearch',id:'steering'}}});
+   return;
+  }
+  send({id:x.id,result:{turnId:mode==='mismatch'?'other':'turn-1'}});
+  send({method:'turn/completed',params:{threadId:'native-thread',turn:{id:'turn-1',status:'completed',items:[
+    {id:'a',type:'agentMessage',phase:'final_answer',text:JSON.stringify(x.params)}
+  ]}}});
+ }
  else if(x.method==='turn/start'){
   if(x.params.input[0].text==='reject-start'){
    send({id:x.id,error:{code:-32603,message:'PRIVATE'}});return;
@@ -69,6 +80,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
    return;
   }
   send({id:x.id,result:{turn:{id:'turn-1'}}});
+  if(text==='inspect-steer')return;
   if(text==='reject-photo'){
    send({method:'turn/completed',params:{threadId:x.params.threadId,turn:{id:'turn-1',status:'failed',error:{codexErrorInfo:'badRequest',message:'Invalid image: SECRET'}}}});
    return;

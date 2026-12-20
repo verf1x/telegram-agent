@@ -5,6 +5,10 @@ import type {
   AttachmentRef,
   MaterialReference,
   StreamFile,
+  Steer,
+  PreparedAttachment,
+  DialogueFile,
+  ConversationMessage,
   Bot,
   BotConfig,
   ConfigSource,
@@ -82,6 +86,7 @@ export class BotController implements Bot {
   private readonly topicControls = new Map<string, AbortController>();
   private readonly topicTitles = new Map<string, AbortController>();
   // At most one background naming turn, outside the slots reserved for user requests.
+  private turns = new Map<string, {steer: Steer; files: DialogueFile[]; config: BotConfig}>();
   private topicTitleQueue = Promise.resolve();
   private readonly preparing = new Set<string>();
   private readonly controllers = new Map<string, AbortController>();
@@ -117,7 +122,7 @@ export class BotController implements Bot {
   }
   private busy(state: DialogueState): boolean {
     return Boolean(
-      state.request ||
+      state.request || state.queue?.length ||
       dialogueOperations(state).length ||
       this.jobs.has(dialogueKey(state)),
     );
@@ -387,7 +392,10 @@ export class BotController implements Bot {
     delete state.pending;
     if (this.busy(state) || this.atCapacity(config)) {
       delete state.clearQueueToken;
-      (state.queue ??= []).push({...task, noticePending: true});
+      const active = state.request;
+      const target = active && !active.stopped && !active.revoked && active.phase !== "unknown"
+        ? {targetRequestId: active.id} : {};
+      (state.queue ??= []).push({...task, ...target, noticePending: true});
       if (updateId === undefined) this.deps.store.put(state);
       else this.deps.store.accept(updateId, state);
       this.control(() => this.queueNotice(state, task.id));
@@ -401,26 +409,108 @@ export class BotController implements Bot {
     if (this.closed || !snapshot.valid || !this.allowed(address.userId, snapshot.config)) return;
     const queue = this.deps.store.findDialogue(address)?.queue;
     const index = queue?.findIndex(task => task.id === id) ?? -1;
-    if (index < 0) return;
-    await this.deps.telegram.sendText(address.userId, `Место в очереди: ${index + 1}.`, {
+    const item = queue?.[index];
+    if (!item) return;
+    const pending = item.steer === "waiting" || item.steer === "sending";
+    const choice = item.steer === "unknown" || item.steer === "separate";
+    const text = item.steer === "unknown" ? "Неизвестно, принял ли Codex уточнение. Если отправить отдельно, оно может повториться."
+      : choice ? "Не удалось уточнить исходное задание. Отправить сообщение отдельно?"
+      : pending ? "Передаю уточнение."
+      : `Место в очереди: ${index + 1}.`;
+    await this.deps.telegram.sendText(address.userId, text, {
       signal: this.topicSignal(address), message_thread_id: address.topicId,
-      reply_markup: {inline_keyboard: [[
-        {text: "Отменить", callback_data: "queue:cancel:" + id},
+      ...(!pending ? {reply_markup: {inline_keyboard: [
+        ...(choice ? [[{text: "Отправить отдельно", callback_data: "queue:send:" + id}]]
+          : item.targetRequestId ? [[{text: "Уточнить текущее", callback_data: "queue:steer:" + id}]] : []),
+        [{text: "Отменить", callback_data: "queue:cancel:" + id},
         {text: "Очистить очередь", callback_data: "queue:clear:" + id},
-      ]]},
+      ]]}} : {}),
     });
     this.previews.get(dialogueKey(address))?.refresh();
     const current = this.deps.store.findDialogue(address);
     const task = current?.queue?.find(item => item.id === id);
-    if (current && task?.noticePending) {
+    if (current && task?.noticePending && task.steer === item.steer) {
       delete task.noticePending;
       this.deps.store.put(current);
     }
   }
-  private activate(state: DialogueState, {sources, noticePending, ...task}: QueuedTask): void {
+  private activate(state: DialogueState, {sources, noticePending, steer, targetRequestId, ...task}: QueuedTask): void {
     state.latestTask = {sources, historyIndex: state.history.length};
     state.request = {...task, started: Date.now(), phase: "preparing"};
   }
+  private releaseWaiting(address: DialogueAddress, requestId: string): void {
+    const state = this.deps.store.get(address);
+    for (const task of state.queue ?? []) {
+      if (task.targetRequestId !== requestId || task.steer !== "waiting") continue;
+      task.steer = "separate";
+      task.noticePending = true;
+      this.deps.store.put(state);
+      this.control(() => this.queueNotice(address, task.id));
+    }
+  }
+
+  private sendWaiting(address: DialogueAddress, requestId: string): void {
+    const turn = this.turns.get(requestId);
+    const signal = this.controllers.get(dialogueKey(address))?.signal;
+    if (!turn || !signal || signal.aborted) return;
+    const state = this.deps.store.get(address);
+    for (const task of state.queue ?? []) {
+      if (task.targetRequestId !== requestId || task.steer !== "waiting") continue;
+      task.steer = "sending";
+      this.deps.store.put(state);
+      this.control(async () => {
+        let outcome: Awaited<ReturnType<Steer>>;
+        try {
+          const attachments: PreparedAttachment[] = [];
+          for (const ref of task.attachments ?? []) {
+            const saved = task.savedAttachments;
+            const id = await this.loadAttachment(address, requestId, task.id, ref,
+              saved && Object.hasOwn(saved, ref.fileId) ? saved[ref.fileId] : undefined, turn.config, signal);
+            attachments.push({name:ref.name, originalFileId:id, text:"", images:[],
+              ...(ref.source === "photo" ? {photo:true} : {})});
+          }
+          this.ensureActive(address, requestId, signal);
+          const ids = new Set(attachments.map(a => a.originalFileId));
+          const files = ids.size ? this.deps.store.listFiles(address).filter(file => ids.has(file.id)) : [];
+          if (files.length !== ids.size) throw new StoredFileUnavailableError();
+          if (files.length) {
+            turn.files.push(...files);
+            this.deps.store.workspace(address, requestId, turn.files);
+          }
+          outcome = await this.abortable(turn.steer({text: task.text, attachments, files,
+            readFile: id => {
+              if (!ids.has(id)) throw new StoredFileUnavailableError();
+              return this.deps.store.readFile(address, id);
+            },
+          }), signal).catch(() => "unknown" as const);
+        } catch { outcome = "unavailable"; }
+        if (this.closed) return;
+        const current = this.deps.store.get(address);
+        const item = current.queue?.find(q => q.id === task.id);
+        if (item?.steer !== "sending") return;
+        if (outcome === "accepted") {
+          if (current.request?.id === requestId) {
+            current.request.text += "\n\n" + task.text;
+            current.latestTask?.sources.push(...task.sources);
+            if (item.attachments?.length) {
+              (current.request.attachments ??= []).push(...item.attachments);
+              current.request.savedAttachments = {...current.request.savedAttachments, ...item.savedAttachments};
+            }
+          }
+          current.queue = current.queue!.filter(q => q !== item);
+          if (!current.queue.length) delete current.queue;
+          this.deps.store.put(current);
+          await this.safeText(address, "Codex принял уточнение.");
+        } else {
+          item.steer = outcome === "unknown" ? "unknown" : "separate";
+          item.noticePending = true;
+          this.deps.store.put(current);
+          await this.queueNotice(address, item.id);
+        }
+      });
+    }
+  }
+
   private queueCallback(address: DialogueAddress, data: string, updateId: number): string {
     const state = this.deps.store.get(address);
     const [, action, id] = data.split(":");
@@ -446,12 +536,30 @@ export class BotController implements Bot {
         answer = "Задание пропущено.";
       }
     } else if (queue?.length && id && data === `queue:${action}:${id}`) {
-      if (action === "cancel" && index >= 0) {
+      const task = queue[index];
+      const transmitting = queue.some(q => q.steer === "sending" || q.steer === "waiting");
+      if (action === "steer" && task?.targetRequestId && !task.steer) {
+        const active = request?.id === task.targetRequestId && !request.stopped && !request.revoked && request.phase !== "unknown";
+        task.steer = active ? "waiting" : "separate";
+        delete state.clearQueueToken;
+        if (!active) task.noticePending = true;
+        this.deps.store.accept(updateId, state);
+        if (active) this.sendWaiting(state, task.targetRequestId);
+        else this.control(() => this.queueNotice(address, id));
+        return active ? "Передаю уточнение." : "Исходное задание завершилось.";
+      }
+      if (action === "send" && (task?.steer === "unknown" || task?.steer === "separate")) {
+        delete task.steer;
+        delete task.targetRequestId;
+        delete task.noticePending;
+        answer = "Задание в очереди.";
+      } else if (action === "cancel" && task && task.steer !== "waiting" && task.steer !== "sending") {
+        this.hideFiles(state, Object.values(task.savedAttachments ?? {}));
         queue.splice(index, 1);
         if (!queue.length) delete state.queue;
         delete state.clearQueueToken;
         answer = "Задание отменено.";
-      } else if (action === "clear" && index >= 0) {
+      } else if (action === "clear" && index >= 0 && !transmitting) {
         const token = state.clearQueueToken = randomUUID();
         this.deps.store.accept(updateId, state);
         this.control(() => this.safeText(state, `Отменить все ожидающие задания (${queue.length})?`, false, {
@@ -461,8 +569,11 @@ export class BotController implements Bot {
           ]],
         }));
         return "Подтвердите очистку очереди.";
-      } else if (id === state.clearQueueToken && (action === "yes" || action === "no")) {
-        if (action === "yes") delete state.queue;
+      } else if (!transmitting && id === state.clearQueueToken && (action === "yes" || action === "no")) {
+        if (action === "yes") {
+          this.hideFiles(state, queue.flatMap(task => Object.values(task.savedAttachments ?? {})));
+          delete state.queue;
+        }
         delete state.clearQueueToken;
         answer = action === "yes" ? "Очередь очищена." : "Очередь сохранена.";
       }
@@ -672,6 +783,28 @@ export class BotController implements Bot {
     }
   }
 
+  private async loadAttachment(address: DialogueAddress, requestId: string, ownerId: string,
+    ref: AttachmentRef, savedId: string | undefined, config: BotConfig, signal: AbortSignal): Promise<string> {
+    const {name,mime} = ref;
+    let id = savedId;
+    if (id) {
+      if (!this.deps.store.listFiles(address).some(file => file.id === id)) throw new StoredFileUnavailableError();
+    } else if (config.localTelegram) {
+      if (!this.deps.telegram.downloadStream) throw new AttachmentError("Загрузка вложений недоступна.");
+      id = (await this.deps.store.saveStream(address,ownerId,{
+        name,mime,chunks:this.deps.telegram.downloadStream(ref.fileId,ref.size,signal),
+      },signal,ref.fileId)).id;
+    } else {
+      if (!this.deps.telegram.downloadFile) throw new AttachmentError("Загрузка вложений недоступна.");
+      const bytes = await this.abortable(this.deps.telegram.downloadFile(ref.fileId, ATTACHMENT_LIMITS.fileBytes, signal), signal);
+      this.ensureActive(address, requestId, signal);
+      if (bytes.byteLength > ATTACHMENT_LIMITS.fileBytes)
+        throw new AttachmentFileError("Лимит на файл составляет 20 МБ. Пришлите файл меньшего размера.");
+      id = this.deps.store.saveAttachment(address, ownerId, ref.fileId, {name,mime,bytes}).id;
+    }
+    return id;
+  }
+
   private async process(address: DialogueAddress, config: BotConfig): Promise<void> {
     const userId = address.userId;
     const key = dialogueKey(address);
@@ -740,23 +873,8 @@ export class BotController implements Bot {
           const saved = this.deps.store.get(address).request?.savedAttachments;
           const savedId = saved && Object.hasOwn(saved, ref.fileId) ? saved[ref.fileId] : undefined;
           try {
-            const {name,mime} = ref;
-            let id = savedId;
-            if (id) {
-              if (!this.deps.store.listFiles(address).some(file => file.id === id)) throw new StoredFileUnavailableError();
-            } else if (config.localTelegram) {
-              if (!this.deps.telegram.downloadStream) throw new AttachmentError("Загрузка вложений недоступна.");
-              id = (await this.deps.store.saveStream(address,request.id,{
-                name,mime,chunks:this.deps.telegram.downloadStream(ref.fileId,ref.size,controller.signal),
-              },controller.signal,ref.fileId)).id;
-            } else {
-              if (!this.deps.telegram.downloadFile) throw new AttachmentError("Загрузка вложений недоступна.");
-              const bytes = await this.abortable(this.deps.telegram.downloadFile(ref.fileId, ATTACHMENT_LIMITS.fileBytes, controller.signal), controller.signal);
-              this.ensureActive(address, request.id, controller.signal);
-              if (bytes.byteLength > ATTACHMENT_LIMITS.fileBytes)
-                throw new AttachmentFileError("Лимит на файл составляет 20 МБ. Пришлите файл меньшего размера.");
-              id = this.deps.store.saveAttachment(address, request.id, ref.fileId, {name,mime,bytes}).id;
-            }
+            const name = ref.name;
+            const id = await this.loadAttachment(address, request.id, request.id, ref, savedId, config, controller.signal);
             materials.push({id,name});
             attachments.push({name,text:"",images:[],originalFileId:id,...(ref.source === "photo" && !request.workspacePhotosOnly ? {photo:true} : {})});
           } catch (error) {
@@ -775,7 +893,7 @@ export class BotController implements Bot {
       state = this.deps.store.get(address);
       this.deps.store.preserveLegacyPreviews(state);
       const inputMaterials = original?.materials ?? materials;
-      const incoming = {
+      const incoming: ConversationMessage = {
         role: "user" as const, text: request.text,
         ...(attachments ? {attachments} : {}),
         ...(inputMaterials.length ? {materials: inputMaterials} : {}),
@@ -785,6 +903,7 @@ export class BotController implements Bot {
       const visible = previousResult && new Set(previousResult.inputFileIds);
       const inactive = new Set([
         ...(state.inactiveFileIds ?? []),
+        ...(state.queue ?? []).flatMap(task => Object.values(task.savedAttachments ?? {})),
         ...Object.values(state.attachmentRetry?.savedAttachments ?? {}),
       ]);
       const files = this.deps.store.listFiles(address).filter(file =>
@@ -796,6 +915,11 @@ export class BotController implements Bot {
       this.deps.store.put(state);
       const response = await this.abortable(this.deps.engine.run({
         requestId: request.id,
+        onTurn: steer => {
+          this.ensureActive(address, request.id, controller.signal);
+          this.turns.set(request.id, {steer, files:[...files], config});
+          this.sendWaiting(address, request.id);
+        },
         userId,
         topicId: address.topicId,
         text: request.text,
@@ -838,6 +962,17 @@ export class BotController implements Bot {
       const current = this.deps.store.get(address);
       if (current.request?.id !== request.id) return;
       if (current.request.stopped) throw new RequestStopped();
+      incoming.text = current.request.text;
+      const added = current.request.attachments?.slice(request.attachments?.length ?? 0) ?? [];
+      for (const ref of added) {
+        const id = current.request.savedAttachments?.[ref.fileId];
+        if (!id) continue;
+        inputFileIds.push(id);
+        incoming.materials = [...(incoming.materials ?? []), {id, name:ref.name}];
+        incoming.attachments = [...(incoming.attachments ?? []), {
+          name:ref.name, originalFileId:id, text:"", images:[], ...(ref.source === "photo" ? {photo:true} : {}),
+        }];
+      }
       const fileIds = current.request.fileIds ?? [];
       const savedIds = new Set(fileIds);
       const resultFiles: MaterialReference[] = fileIds.length
@@ -915,6 +1050,8 @@ export class BotController implements Bot {
       this.failRequest(current, abandoned, {message});
       if (abandoned) await this.cleanRetiredThreads(address);
     } finally {
+      this.turns.delete(request.id);
+      if (!this.closed) this.releaseWaiting(address, request.id);
       this.preparing.delete(dialogueKey(address));
       clearTimeout(timer);
       clearInterval(typing);
@@ -1756,6 +1893,11 @@ export class BotController implements Bot {
           const state = this.deps.store.findDialogue(address);
           if (!state) continue;
           for (const task of state.queue ?? []) {
+            if (task.steer === "waiting" || task.steer === "sending") {
+              task.steer = task.steer === "sending" ? "unknown" : "separate";
+              task.noticePending = true;
+              this.deps.store.put(state);
+            }
             if (task.noticePending) this.control(() => this.queueNotice(address, task.id));
           }
           if (state.request?.attachments?.length && !state.request.savedAttachments && state.pending) {

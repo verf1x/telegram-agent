@@ -135,6 +135,21 @@ END_SCRIPT
     assert.match(cid,/^[a-f0-9]{12}$/);
     const top=execFileSync('docker',['top',cid,'-eo','pid,comm'],{encoding:'utf8'});
     assert.deepEqual(top.trim().split('\n').slice(1).map(row=>row.trim().split(/\s+/)[1]),['docker-init','codex']);
+    pending=''; output='';
+    const doc={id:randomUUID(),name:'detail.txt',size:6,mime:'text/plain'};
+    const filename=doc.id+'.txt';
+    extra=`test "$(cat /work/materials/${filename})" = detail;`;
+    let ack:Promise<string>|undefined;
+    await engine.run({...request,threadId:first.threadId,onTurn:steer=>{
+      writeFileSync(join(originals,filename),'detail');
+      ack=steer({text:'STEER_MARKER',files:[doc],attachments:[
+        {name:doc.name,originalFileId:doc.id,text:'',images:[]},
+      ]});
+    }});
+    assert.equal(await ack,'accepted');
+    assert.match(output,/PASS/);
+    assert.ok(history.includes('STEER_MARKER') && history.includes(filename));
+    assert.equal(readFileSync(join(work,'result'),'utf8').trim().split('\n').at(-1),cid);
     if(process.env.VERFIX_TEST_PUBLIC==='1'){
       pending='';output='';
       extra=`python -I -c 'import socket

@@ -660,3 +660,21 @@ test('web search on a resumed turn keeps Markdown, formulas, tables and code int
   assert.deepEqual(events,[{kind:'stage',stage:'searching'},{kind:'stage',stage:'responding'}]);
   assert.equal(answer.text,'[Data](https://example.org)\n\n| x |\n|---|\n| $x^2$ |\n\n```js\nx*x\n```');
 });
+
+test('turn/steer binds native IDs and sends the photo with the clarification', {timeout:5000}, async t=>{
+  const runtimeDir=await mkdtemp(join(tmpdir(),'verfix-steer-'));
+  const engine=new CodexEngine({runtimeDir,codexCommand:resolve('tests/fixtures/codex.mjs')});
+  t.after(async()=>{await engine.close();await rm(runtimeDir,{recursive:true,force:true});});
+  let result:Promise<string>|undefined;
+  const response=await engine.run({userId:1,text:'inspect-steer',model:'gpt-6.1-sol',effort:'medium',
+    signal:AbortSignal.timeout(3000),onThread:()=>{},onTurn:steer=>{
+      result=steer({text:'detail',attachments:[{name:'a.jpg',originalFileId:'a',photo:true,text:'',images:[]}],
+        files:[{id:'a',name:'a.jpg',mime:'image/jpeg',size:3}],readFile:()=>Buffer.from('ffd8ff','hex')});
+    }});
+  assert.equal(await result,'accepted');
+  const {threadId,expectedTurnId,input}=JSON.parse(response.text);
+  assert.equal(threadId,'native-thread');
+  assert.equal(expectedTurnId,'turn-1');
+  assert.equal(input[0].text,'detail');
+  assert.deepEqual(input.at(-1),{type:'image',url:'data:image/jpeg;base64,/9j/'});
+});

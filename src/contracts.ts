@@ -204,7 +204,11 @@ export interface EngineHealth {
   detail?: string;
 }
 
+export type SteerInput = Pick<ModelRequest, "text" | "attachments" | "files" | "readFile">;
+export type Steer = (input: SteerInput) => Promise<"accepted" | "unavailable" | "unknown">;
+
 export interface ModelRequest extends ModelSelection {
+  onTurn?: (steer: Steer) => void;
   requestId?: string;
   userId: UserId;
   topicId?: number | undefined;

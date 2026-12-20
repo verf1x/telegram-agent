@@ -1,6 +1,6 @@
 import {
   openAsBlob, chmodSync, closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync,
-  readdirSync, linkSync, rmSync, rmdirSync, unlinkSync, writeFileSync,
+  readdirSync, renameSync, linkSync, rmSync, rmdirSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { open } from "node:fs/promises";
 import type { Stats } from "node:fs";
@@ -131,19 +131,25 @@ export class DirectoryPayloads {
     const view = lstatSync(originals, {throwIfNoEntry:false});
     if (view && !view.isDirectory()) throw new MaterialStorageError();
     if (!view) mkdirSync(originals, {mode:0o700});
-    else for (const name of readdirSync(originals)) unlinkSync(join(originals, name));
+    const obsolete = new Set(readdirSync(originals));
+    obsolete.delete("index.json");
     const index = [];
     for (const file of files) {
       const path = this.path(file.file_key);
       const info = lstatSync(path);
-      if (!info.isFile() || info.nlink !== 1 || info.size !== file.size) throw new MaterialStorageError();
+      if (!this.trusted(file.file_key, info) || info.size !== file.size) throw new MaterialStorageError();
       const name = materialName(file.prepared ? {id:file.id,name:'preview.json'} : file);
       index.push({id:file.id,name:file.name,path:'/work/materials/'+name,prepared:Boolean(file.prepared)});
       const destination = join(originals, name);
-      linkSync(path, destination);
+      if (!obsolete.delete(name)) linkSync(path, destination);
+      else if (info.nlink !== 2 || this.links.get(file.file_key) !== destination) throw new MaterialStorageError();
       this.links.set(file.file_key, destination);
     }
-    writeFileSync(join(originals,'index.json'),JSON.stringify(index),{flag:'wx',mode:0o600});
+    // An active turn can read its previous files throughout a clarification.
+    for (const name of obsolete) unlinkSync(join(originals, name));
+    const temp = join(originals, ".index.tmp");
+    writeFileSync(temp, JSON.stringify(index), {flag:"wx",mode:0o600});
+    renameSync(temp, join(originals, "index.json"));
     return {work, originals};
   }
 
