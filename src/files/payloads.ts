@@ -1,7 +1,8 @@
 import {
-  chmodSync, closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync,
+  openAsBlob, chmodSync, closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync,
   readdirSync, linkSync, rmSync, rmdirSync, unlinkSync, writeFileSync,
 } from "node:fs";
+import { open } from "node:fs/promises";
 import type { Stats } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
@@ -139,6 +140,17 @@ export class DirectoryPayloads {
     return join(this.directory, key);
   }
 
+  async putStream(key:string, chunks:AsyncIterable<Uint8Array>, onCreated:()=>void):Promise<number> {
+    const file = await open(this.path(key),"wx",0o600);
+    try {
+      onCreated();
+      await file.writeFile(chunks);
+      await file.sync();
+      syncDirectory(this.directory);
+      return (await file.stat()).size;
+    } finally { await file.close(); }
+  }
+
   put(key: string, bytes: Uint8Array, onCreated: () => void): void {
     const fd = openSync(this.path(key), "wx", 0o600);
     try {
@@ -169,6 +181,13 @@ export class DirectoryPayloads {
       // Keep transient filesystem errors eligible for retry when the bytes are requested.
       return !isUnavailablePayload(error);
     }
+  }
+
+  blob(key:string,size:number,mime:string):Promise<Blob> {
+    const path = this.path(key);
+    const info = lstatSync(path);
+    if (!this.trusted(key,info) || info.size !== size) throw new MaterialStorageError();
+    return openAsBlob(path,{type:mime});
   }
 
   read(key: string): Uint8Array {

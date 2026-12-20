@@ -106,7 +106,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
   }
   if(text.startsWith('files:')){
    fileScenario=text.slice(6);toolTurn=x.params.threadId;
-   send({id:999,method:'item/tool/call',params:{threadId:toolTurn,turnId:'turn-1',callId:'workspace-1',tool:fileScenario==='legacy'?'isolated_compute':'isolated_workspace',arguments:fileScenario==='legacy'?{code:JSON.stringify({command:"printf 'a,b\\n1,2' > /work/result.csv"})}:{command:"printf 'a,b\\n1,2' > /work/result.csv"}}});return;
+   send({id:999,method:'item/tool/call',params:{threadId:toolTurn,turnId:'turn-1',callId:'workspace-1',tool:fileScenario==='legacy'?'isolated_compute':'isolated_workspace',arguments:fileScenario==='stream'?{command:"truncate -s 51M /work/result.csv"}:fileScenario==='legacy'?{code:JSON.stringify({command:"printf 'a,b\\n1,2' > /work/result.csv"})}:{command:"printf 'a,b\\n1,2' > /work/result.csv"}}});return;
   }
   if(text.startsWith('native-image:')){
    const scenario=text.slice('native-image:'.length);

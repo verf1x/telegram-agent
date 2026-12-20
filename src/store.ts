@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { RESPONSE_FILE_LIMITS, ResponseFileError } from "./contracts.ts";
-import type { DialogueFile, GeneratedFile } from "./contracts.ts";
+import type { DialogueFile, GeneratedFile, StreamFile } from "./contracts.ts";
 import { DatabaseSync } from "node:sqlite";
 import type { StatementSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
@@ -516,7 +516,7 @@ export class SqliteStore {
     this.fileTransaction(state, write => {
       for (const {id, name, attachment} of archived) {
         const bytes = Buffer.from(JSON.stringify(attachment));
-        this.insertFile(state, id, { name, mime: "application/json", bytes }, write, 1);
+        this.insertFile(state, { id,name,mime:"application/json",size:bytes.length }, write, bytes, 1);
       }
       this.put(state);
     });
@@ -607,6 +607,16 @@ export class SqliteStore {
       return [prepared ? {...file, prepared: true} : file];
     });
   }
+  async fileBlob(address:DialogueAddress,id:string):Promise<Blob> {
+    const row = this.db.prepare("SELECT file_key,size,mime FROM dialogue_files WHERE user_id=? AND topic_id=? AND id=?")
+      .get(address.userId,address.topicId??0,id) as {file_key:string|null;size:number;mime:string}|undefined;
+    if (!row?.file_key || !(this.payloads instanceof DirectoryPayloads)) throw new StoredFileUnavailableError();
+    try { return await this.payloads.blob(row.file_key,row.size,row.mime); }
+    catch (error) {
+      if (isUnavailablePayload(error)) throw new StoredFileUnavailableError();
+      throw error;
+    }
+  }
   readFile(user: number | DialogueAddress, id: string): Uint8Array {
     const address = typeof user === "number" ? {userId:user} : user;
     const row = this.db.prepare("SELECT bytes,file_key,size FROM dialogue_files WHERE user_id=? AND topic_id=? AND id=?")
@@ -634,14 +644,32 @@ export class SqliteStore {
   saveResponseImage(user: DialogueAddress, requestId: string, image: GeneratedFile, quota = RESPONSE_FILE_LIMITS.dialogueBytes as number): DialogueFile {
     return this.persistFile(user, image, quota, {id: requestId, kind: "image"});
   }
-  private persistFile(user: number | DialogueAddress, file: GeneratedFile, quota: number, owner?: {id: string} & ({kind: "file" | "image"} | {kind: "attachment"; fileId: string})): DialogueFile {
+  async saveStream(address:DialogueAddress, requestId:string, file:StreamFile, signal:AbortSignal, attachmentId?:string):Promise<DialogueFile> {
+    const storage = this.payloads;
+    if (!(storage instanceof DirectoryPayloads)) throw new MaterialStorageError();
+    const id = randomUUID();
+    const created:string[] = [];
+    try {
+      const size = await storage.putStream(id,file.chunks,()=>created.push(id));
+      signal.throwIfAborted();
+      return this.persistFile(address,{id,size,name:file.name,mime:file.mime},Number.MAX_SAFE_INTEGER,
+        attachmentId === undefined ? {id:requestId,kind:"file"} : {id:requestId,kind:"attachment",fileId:attachmentId});
+    } catch (error) {
+      if (created.length) this.reclaimFailedWrites(address,storage,created);
+      if (error instanceof Error && "code" in error && error.code === "ENOSPC")
+        throw new ResponseFileError("На диске нет места для нового файла. Прежние материалы сохранены.");
+      throw error;
+    }
+  }
+  private persistFile(user: number | DialogueAddress, file: GeneratedFile | DialogueFile, quota: number, owner?: {id: string} & ({kind: "file" | "image"} | {kind: "attachment"; fileId: string})): DialogueFile {
     const address = typeof user === "number" ? {userId:user} : user;
-    if (!(file.bytes instanceof Uint8Array) || file.bytes.byteLength > RESPONSE_FILE_LIMITS.fileBytes)
+    const bytes = "bytes" in file ? file.bytes : undefined;
+    if (bytes !== undefined && (!(bytes instanceof Uint8Array) || bytes.byteLength > RESPONSE_FILE_LIMITS.fileBytes))
       throw new ResponseFileError("Файл превышает 50 МБ. Попросите уменьшить его размер.");
     if (!Number.isSafeInteger(quota) || quota <= 0) throw new Error("Invalid file quota");
     const name = file.name.replace(/\\/g,"/").split("/").at(-1)!.replace(/[\x00-\x1f\x7f]/g,"_").slice(0,180) || "document";
     const mime = /^[a-zA-Z0-9.+-]+\/[a-zA-Z0-9.+-]+$/.test(file.mime) ? file.mime : "application/octet-stream";
-    const result = {id: randomUUID(),name,mime,size:file.bytes.byteLength};
+    const result = "bytes" in file ? {id: randomUUID(),name,mime,size:file.bytes.byteLength} : {id:file.id,name,mime,size:file.size};
     return this.fileTransaction(address, write => {
       const state = owner ? this.get(address) : undefined;
       const request = state?.request;
@@ -651,7 +679,7 @@ export class SqliteStore {
         throw new ResponseFileError("Не более 10 файлов ответа на задание. Готовые файлы сохранены.");
       const used = (this.db.prepare("SELECT coalesce(sum(size),0) AS size FROM dialogue_files WHERE user_id=? AND topic_id=?").get(address.userId,address.topicId??0) as {size:number}).size;
       if (used + result.size > quota) throw new DialogueFileQuotaError();
-      this.insertFile(address, result.id, { name, mime, bytes: file.bytes }, write);
+      this.insertFile(address,result,write,bytes);
       if (state && request && owner) {
         if (owner.kind === "attachment") {
           request.savedAttachments = {...request.savedAttachments, [owner.fileId]: result.id};
@@ -696,11 +724,12 @@ export class SqliteStore {
     payloads.remove(queued.filter(row => !row.referenced).map(row => row.file_key));
     this.db.prepare("DELETE FROM payload_deletions WHERE user_id=? AND topic_id=?").run(userId, topicId);
   }
-  private insertFile(address: DialogueAddress, id: string, file: GeneratedFile, write: WritePayload, prepared = 0): void {
-    const key = write(id, file.bytes);
+  private insertFile(address: DialogueAddress, file: DialogueFile, write: WritePayload, bytes?:Uint8Array, prepared = 0): void {
+    // Streams already have a durable payload under their assigned key.
+    const key = bytes ? write(file.id,bytes) : file.id;
     this.db.prepare("INSERT INTO dialogue_files(id,user_id,topic_id,name,mime,size,bytes,prepared,file_key) VALUES(?,?,?,?,?,?,?,?,?)")
-      .run(id, address.userId, address.topicId ?? 0, file.name, file.mime, file.bytes.byteLength,
-        key ? Buffer.alloc(0) : file.bytes, prepared, key);
+      .run(file.id, address.userId, address.topicId ?? 0, file.name, file.mime, file.size,
+        key ? Buffer.alloc(0) : bytes!, prepared, key);
   }
   close(): void {
     this.db.close();

@@ -140,6 +140,7 @@ export interface DraftOptions {
   signal?: AbortSignal;
 }
 
+export interface StreamFile { chunks: AsyncIterable<Uint8Array>; name: string; mime: string; }
 export interface GeneratedFile { bytes: Uint8Array; name: string; mime: string; }
 export interface MaterialReference { id: string; name: string; }
 export interface DialogueFile extends MaterialReference { mime: string; size: number; prepared?: true; }
@@ -149,6 +150,7 @@ export class ResponseFileError extends Error {
 }
 
 export interface TelegramTransport {
+  sendStoredFile?(chatId:ChatId,file:{name:string;blob:Blob},options?:SendOptions):Promise<number>;
   sendFile?(chatId: ChatId, file: GeneratedFile, options?: SendOptions): Promise<number>;
   getUpdates(options: {
     offset?: number;
@@ -164,6 +166,7 @@ export interface TelegramTransport {
   renameTopic(chatId: ChatId, topicId: number, name: string, signal?: AbortSignal): Promise<void>;
   deleteTopic(chatId: ChatId, topicId: number, signal?: AbortSignal): Promise<void>;
   answerCallback(id: string, text?: string, signal?: AbortSignal): Promise<void>;
+  downloadStream?(fileId:string, expected?:number, signal?:AbortSignal): AsyncIterable<Uint8Array>;
   downloadFile?(fileId: string, maxBytes: number, signal?: AbortSignal): Promise<Uint8Array>;
 }
 
@@ -234,6 +237,7 @@ export interface ModelRequest extends ModelSelection {
   workspace?: () => {work:string; originals:string} | undefined;
   readFile?: (id: string) => Uint8Array;
   /** Persist each completed file before the agent continues or the request ends. */
+  onStreamFile?: (file:StreamFile) => Promise<DialogueFile>;
   onFile?: (file: GeneratedFile) => Promise<DialogueFile>;
   onProgress?: (progress: ModelProgress) => void;
   signal: AbortSignal;
@@ -273,6 +277,7 @@ export interface ModelEngine {
 }
 
 export interface BotConfig {
+  localTelegram?: import("./telegram/local.ts").LocalTelegram;
   botToken: string;
   ownerId: UserId;
   allowedUserIds: UserId[];

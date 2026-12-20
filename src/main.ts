@@ -81,7 +81,7 @@ async function main(): Promise<void> {
     await engine.recover();
     store = openLocalStore(database);
     await chmod(database,0o600);
-    const telegram = new TelegramApi(initial.botToken);
+    const telegram = new TelegramApi(initial.botToken,initial.localTelegram);
     await telegram.requireTopics(stop.signal);
     const attachments = new SandboxedAttachmentReader();
     bot = createBot({config,store,engine,telegram,attachments});

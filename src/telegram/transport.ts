@@ -1,3 +1,5 @@
+import {localBytes, localTelegram} from './local.ts';
+import {AttachmentError} from '../contracts.ts';
 import type { ChatId, DraftOptions, GeneratedFile, OutgoingPart, SendOptions, TelegramTransport, TelegramUpdate } from '../contracts.ts';
 import { AttachmentFileError, ATTACHMENT_LIMITS, RESPONSE_FILE_LIMITS } from '../contracts.ts';
 import { formatText } from './format.ts';
@@ -8,11 +10,20 @@ export class TelegramError extends Error {
   readonly code: number;
   readonly richUnsupported: boolean;
   readonly topicMissing: boolean;
+  readonly fileReason: string;
   constructor(code: number, description: string, retryAfter?: number, richUnsupported = false) {
     // Descriptions and network causes can include the URL, hence the bot token.
     super(`Telegram API: ${code || 'network error'}`);
     this.name = 'TelegramError';
     this.code = code;
+    this.fileReason = code === 413 || /file (is )?too (big|large)|FILE_TOO_BIG/i.test(description)
+      ? "Размер файла превышает предел Telegram."
+      : /file_id|file identifier|FILE_REFERENCE/i.test(description) ? "Telegram не принял идентификатор файла."
+      : code === 429 ? "Telegram ограничил частоту запросов."
+      : code === 404 || code === 410 ? "Файл недоступен на сервере Telegram."
+      : code === 400 ? "Telegram отклонил параметры запроса."
+      : code >= 500 ? "Сервер Telegram временно недоступен."
+      : code ? "Telegram отклонил запрос." : "Соединение с Bot API прервалось.";
     this.retryAfter = retryAfter;
     this.permanent = code >= 400 && code < 500 && ![408,409,429].includes(code);
     this.richUnsupported = richUnsupported;
@@ -20,12 +31,19 @@ export class TelegramError extends Error {
   }
 }
 
+export class UnconfirmedDocument extends Error {
+  constructor() { super("Telegram не подтвердил номер сообщения или размер отправленного файла."); }
+}
+
 export class TelegramApi implements TelegramTransport {
   readonly #token: string;
   readonly #baseUrl: string;
   readonly #fetch: typeof fetch;
-  constructor(token: string, options: {baseUrl?:string;fetch?:typeof fetch} = {}) {
+  readonly #filesDir?:string;
+  constructor(token: string, options: {filesDir?:string;baseUrl?:string;fetch?:typeof fetch} = {}) {
     this.#token = token;
+    if (options.filesDir !== undefined)
+      this.#filesDir = localTelegram(options.baseUrl ?? '',options.filesDir).filesDir;
     this.#baseUrl = (options.baseUrl ?? 'https://api.telegram.org').replace(/\/$/,'');
     this.#fetch = options.fetch ?? fetch;
   }
@@ -37,7 +55,10 @@ export class TelegramApi implements TelegramTransport {
         method:'POST', signal:combined, redirect:'error',
         ...(data instanceof FormData ? {body:data} : {headers:{'content-type':'application/json'},body:JSON.stringify(data)}),
       });
-      const body = await response.json() as {ok?:boolean;result:T;error_code?:number;description?:string;parameters?:{retry_after?:number}};
+      const body = await response.json().catch(error=>{
+        if (!response.ok) throw new TelegramError(response.status,'');
+        throw error;
+      }) as {ok?:boolean;result:T;error_code?:number;description?:string;parameters?:{retry_after?:number}};
       if (!response.ok || !body.ok) {
         const code = body.error_code ?? response.status;
         const description = body.description ?? '';
@@ -72,6 +93,22 @@ export class TelegramApi implements TelegramTransport {
   }
   async deleteMessage(chatId: ChatId, messageId: number, signal?: AbortSignal): Promise<void> {
     await this.#call('deleteMessage',{chat_id:chatId,message_id:messageId},signal,2500);
+  }
+  async *downloadStream(fileId:string, expected?:number, signal?:AbortSignal): AsyncGenerator<Uint8Array> {
+    try {
+      if (!this.#filesDir) throw new AttachmentError('Не настроена папка локального Bot API.');
+      const file = await this.#call<{file_path:string;file_size?:number}>('getFile',{file_id:fileId},signal,1_200_000);
+      const size = file.file_size ?? expected;
+      if (size === undefined || !Number.isSafeInteger(size) || size < 0 || (expected !== undefined && expected !== size))
+        throw new AttachmentError('Telegram не подтвердил размер вложения.');
+      yield* localBytes(this.#filesDir,this.#token,file.file_path,size,signal);
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (error instanceof AttachmentError) throw error;
+      if (error instanceof TelegramError) throw new AttachmentError(
+        'Не удалось загрузить вложение. '+error.fileReason+(error.code ? ' Код '+error.code+'.' : ''));
+      throw new AttachmentError('Не удалось прочитать вложение из папки локального Bot API.');
+    }
   }
   async downloadFile(fileId: string, maxBytes: number, signal?: AbortSignal): Promise<Uint8Array> {
     const limit = Math.min(maxBytes,ATTACHMENT_LIMITS.fileBytes);
@@ -127,13 +164,20 @@ export class TelegramApi implements TelegramTransport {
   }
   async sendFile(chatId: ChatId, file: GeneratedFile, options: SendOptions = {}): Promise<number> {
     if (file.bytes.byteLength > RESPONSE_FILE_LIMITS.fileBytes) throw new TelegramError(413,'file too large');
+    return this.sendStoredFile(chatId,{name:file.name,blob:new Blob([Buffer.from(file.bytes)],{type:file.mime})},options);
+  }
+  async sendStoredFile(chatId:ChatId,file:{name:string;blob:Blob},options:SendOptions={}):Promise<number> {
+    if (!this.#filesDir && file.blob.size > RESPONSE_FILE_LIMITS.fileBytes) throw new TelegramError(413,'file too large');
     const form = new FormData();
     form.set('chat_id',String(chatId));
     if (options.message_thread_id !== undefined) form.set('message_thread_id',String(options.message_thread_id));
-    form.set('document',new Blob([Buffer.from(file.bytes)],{type:file.mime}),file.name.replace(/[\x00-\x1f\x7f/\\]/g,'_').slice(0,180) || 'document');
+    form.set('document',file.blob,file.name.replace(/[\x00-\x1f\x7f/\\]/g,'_').slice(0,180) || 'document');
     form.set('disable_content_type_detection','true');
     if (options.reply_markup) form.set('reply_markup',JSON.stringify(options.reply_markup));
-    const sent = await this.#call<{message_id:number}>('sendDocument',form,options.signal,120_000);
+    const sent = await this.#call<{message_id:number;document?:{file_size?:number}}>('sendDocument',form,options.signal,this.#filesDir ? 1_200_000 : 120_000);
+    if (!Number.isSafeInteger(sent?.message_id) || sent.message_id <= 0 ||
+        (this.#filesDir && sent.document?.file_size !== file.blob.size))
+      throw new UnconfirmedDocument();
     return sent.message_id;
   }
   async sendPart(chatId: ChatId, part: OutgoingPart, options: SendOptions = {}): Promise<number> {

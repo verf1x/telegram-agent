@@ -20,14 +20,15 @@ try:
  file=os.open(parts[-1],os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
  try:
   info=os.fstat(file)
-  if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or info.st_size>50000000: raise RuntimeError('File denied or exceeds 50 MB')
+  if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1: raise RuntimeError('File denied or exceeds 50 MB')
   size=0
   while True:
    data=os.read(file,65536)
    if not data: break
    size+=len(data)
-   if size>50000000: raise RuntimeError('File exceeds 50 MB')
+   if size>info.st_size: raise RuntimeError('File changed')
    sys.stdout.buffer.write(data)
+  if size!=info.st_size or os.fstat(file).st_mtime_ns!=info.st_mtime_ns: raise RuntimeError('File changed')
  finally: os.close(file)
 finally: os.close(fd)
 `;
@@ -128,12 +129,33 @@ export class IsolatedWorkspace {
     const result=await this.docker(['exec','-i',this.name,'timeout','--signal=KILL','120','/bin/bash','-c','exec 2>&1\n'+command+'\n'],signal,131072);
     return {code:result.code,output:result.bytes.toString('utf8')};
   }
-  async export(path:string,name:string,mime:string,signal:AbortSignal):Promise<GeneratedFile> {
+  async *exportStream(path:string,signal:AbortSignal):AsyncGenerator<Buffer> {
     if(typeof path!=='string'||path.length>4096||!path.startsWith('/work/')||path.split('/').some(part=>part==='.'||part==='..'))throw new ResponseFileError('Выдавать можно только файлы из /work текущего задания.');
     await this.ensure(signal);
-    const result=await this.docker(['exec',this.name,'/usr/local/bin/python','-I','-c',exporter,path],signal,RESPONSE_FILE_LIMITS.fileBytes);
-    if(result.code)throw new ResponseFileError('Не удалось получить файл: проверьте путь, ссылки и размер (до 50 МБ).');
-    return {bytes:result.bytes,name,mime};
+    const child=spawn('docker',['exec',this.name,'/usr/local/bin/python','-I','-c',exporter,path],{
+      env:{PATH:process.env.PATH??'/usr/bin:/bin',LANG:'C.UTF-8'},stdio:['ignore','pipe','ignore'],signal,
+    });
+    const completed=new Promise<boolean>(resolve=>{
+      child.once('error',()=>resolve(false));
+      child.once('close',code=>resolve(code===0));
+    });
+    try {
+      yield* child.stdout;
+      signal.throwIfAborted();
+      if (!await completed) throw new ResponseFileError('Не удалось получить файл. Проверьте путь, ссылки и завершение записи.');
+    } finally {
+      if(child.exitCode===null) child.kill('SIGKILL');
+    }
+  }
+  async export(path:string,name:string,mime:string,signal:AbortSignal):Promise<GeneratedFile> {
+    const chunks:Buffer[]=[];
+    let size=0;
+    for await(const chunk of this.exportStream(path,signal)) {
+      size+=chunk.length;
+      if(size>RESPONSE_FILE_LIMITS.fileBytes) throw new ResponseFileError('Файл превышает 50 МБ.');
+      chunks.push(chunk);
+    }
+    return {bytes:Buffer.concat(chunks,size),name,mime};
   }
   async addImage(file:GeneratedFile,signal:AbortSignal):Promise<string>{
     await this.ensure(signal);

@@ -5,6 +5,7 @@ import type {
   DialogueAddress,
   AttachmentRef,
   MaterialReference,
+  StreamFile,
   PreparedAttachment,
   Bot,
   BotConfig,
@@ -23,6 +24,7 @@ import type {
 import {
   dialogueKey,
   ATTACHMENT_LIMITS,
+  RESPONSE_FILE_LIMITS,
   AttachmentBatchError,
   AttachmentError,
   AttachmentFileError,
@@ -36,7 +38,7 @@ import {
 import { BROADCAST_CALLBACK, BROADCAST_COMMAND, BroadcastController } from "./broadcast.ts";
 import { formatAnswer, formatText } from "./telegram/format.ts";
 import { DraftRateLimit, RequestPreview, STOP_CALLBACK } from "./telegram/preview.ts";
-import { TelegramError } from "./telegram/transport.ts";
+import { TelegramError, UnconfirmedDocument } from "./telegram/transport.ts";
 import { dialogueOperations, DialogueFileQuotaError, SqliteStore, StoredDialogueError, StoredFileUnavailableError } from "./store.ts";
 import type { AttachmentTask, DialogueState, TaskSource } from "./store.ts";
 import { compactionInput, recentHistoryStart, SUMMARY_BYTES } from "./dialogue-context.ts";
@@ -321,10 +323,10 @@ export class BotController implements Bot {
     if (ref) {
       const refs = [...(state.pending?.refs ?? []), ref];
       const fileTooLarge = ref.size !== undefined && (
-        !Number.isSafeInteger(ref.size) || ref.size < 0 || ref.size > ATTACHMENT_LIMITS.fileBytes
+        !Number.isSafeInteger(ref.size) || ref.size < 0 || (!config.localTelegram && ref.size > ATTACHMENT_LIMITS.fileBytes)
       );
-      const batchTooLarge = refs.length > ATTACHMENT_LIMITS.files ||
-        refs.reduce((n, r) => n + (r.size ?? 0), 0) > ATTACHMENT_LIMITS.batchBytes;
+      const batchTooLarge = !config.localTelegram && (refs.length > ATTACHMENT_LIMITS.files ||
+        refs.reduce((n, r) => n + (r.size ?? 0), 0) > ATTACHMENT_LIMITS.batchBytes);
       if (fileTooLarge || batchTooLarge) {
         this.cancelAlbum(address);
         if (message.media_group_id) {
@@ -663,7 +665,7 @@ export class BotController implements Bot {
       const preparationNotes: string[] = [];
       if (request.attachments?.length) {
         this.preparing.add(dialogueKey(address));
-        const files: Array<{name: string; mime: string; bytes: Uint8Array; originalFileId: string; index: number}> = [];
+        const files: Array<{name: string; mime: string; bytes?: Uint8Array; originalFileId: string; index: number}> = [];
         let total = 0;
         for (const [index, ref] of request.attachments.entries()) {
           if (request.excludedAttachments?.[index]) continue;
@@ -671,8 +673,29 @@ export class BotController implements Bot {
           const saved = this.deps.store.get(address).request?.savedAttachments;
           const savedId = saved && Object.hasOwn(saved, ref.fileId) ? saved[ref.fileId] : undefined;
           try {
+            if (config.localTelegram) {
+              const {name,mime} = ref;
+              if (!this.deps.telegram.downloadStream) throw new AttachmentError("Загрузка вложений недоступна.");
+              const stored = savedId
+                ? this.deps.store.listFiles(address).find(file=>file.id===savedId)
+                : await this.deps.store.saveStream(address,request.id,{
+                    name,mime,chunks:this.deps.telegram.downloadStream(ref.fileId,ref.size,controller.signal),
+                  },controller.signal,ref.fileId);
+              if (!stored) throw new StoredFileUnavailableError();
+              const preview = this.deps.attachments && stored.size <= ATTACHMENT_LIMITS.fileBytes &&
+                total + stored.size <= ATTACHMENT_LIMITS.batchBytes && index < ATTACHMENT_LIMITS.files;
+              if (preview) total += stored.size;
+              files.push({name,mime,originalFileId:stored.id,index,
+                ...(preview ? {bytes:this.deps.store.readFile(address,stored.id)} : {})});
+              continue;
+            }
             let bytes: Uint8Array;
             if (savedId) {
+              const stored = this.deps.store.listFiles(address).find(file=>file.id===savedId);
+              if (stored && stored.size > ATTACHMENT_LIMITS.fileBytes) {
+                files.push({name:ref.name,mime:ref.mime,originalFileId:savedId,index});
+                continue;
+              }
               bytes = this.deps.store.readFile(address, savedId);
             } else {
               if (!this.deps.telegram.downloadFile)
@@ -708,17 +731,17 @@ export class BotController implements Bot {
           let prepared: PreparedAttachment | undefined;
           let exceedsPreparationLimit = false;
           const macroWorkbook = /\.xlsm$/i.test(file.name);
-          if (this.deps.attachments) {
+          if (this.deps.attachments && file.bytes) {
             try {
-              const result = await this.abortable(this.deps.attachments.prepare([file], controller.signal), controller.signal);
+              const result = await this.abortable(this.deps.attachments.prepare([{...file,bytes:file.bytes}], controller.signal), controller.signal);
               if (result.length === 1) prepared = result[0];
             } catch (error) {
-              if (error instanceof AttachmentFileError) {
+              if (error instanceof AttachmentFileError && !config.localTelegram) {
                 const advice = macroWorkbook ? " Если книга открывается, пересохраните её в .xlsx без макросов." : "";
                 this.excludeAttachment(address, file.index, error.message + advice, file.originalFileId);
                 continue;
               }
-              if (!(error instanceof AttachmentError) || error instanceof AttachmentReaderUnavailableError) throw error;
+              if (!(error instanceof AttachmentError) || (!config.localTelegram && error instanceof AttachmentReaderUnavailableError)) throw error;
               exceedsPreparationLimit = error instanceof AttachmentBatchError;
             }
             this.ensureActive(address, request.id, controller.signal);
@@ -796,6 +819,10 @@ export class BotController implements Bot {
             if (!availableIds.has(id)) throw new ResponseFileError("Файл недоступен в контексте задания.");
             return this.deps.store.readFile(address, id);
           },
+          ...(config.localTelegram ? {onStreamFile: (file:StreamFile) => {
+            this.ensureActive(address,request.id,controller.signal);
+            return this.deps.store.saveStream(address,request.id,file,controller.signal);
+          }} : {}),
           onFile: async (file) => {
             this.ensureActive(address,request.id,controller.signal);
             return this.deps.store.saveResponseFile(address,request.id,file,config.dialogueFileBytes);
@@ -1104,17 +1131,27 @@ export class BotController implements Bot {
         if (part.kind === "file") {
           const file = this.deps.store.listFiles(address).find(file=>file.id===part.id);
           if (!file) throw new StoredFileUnavailableError();
-          if (!this.deps.telegram.sendFile) throw new Error("File delivery unavailable");
-          await this.abortable(this.deps.telegram.sendFile(userId,{...file,bytes:this.deps.store.readFile(address,file.id)}, options), controller.signal);
+          if (snapshot.config.localTelegram) {
+            if (!this.deps.telegram.sendStoredFile) throw new Error("File delivery unavailable");
+            const blob = await this.deps.store.fileBlob(address,file.id);
+            controller.signal.throwIfAborted();
+            await this.abortable(this.deps.telegram.sendStoredFile(userId,{name:file.name,blob},options),controller.signal);
+          } else {
+            if (file.size > RESPONSE_FILE_LIMITS.fileBytes) throw new TelegramError(413,"cloud upload limit");
+            if (!this.deps.telegram.sendFile) throw new Error("File delivery unavailable");
+            await this.abortable(this.deps.telegram.sendFile(userId,{...file,bytes:this.deps.store.readFile(address,file.id)}, options), controller.signal);
+          }
         } else await this.abortable(this.deps.telegram.sendPart(userId, part, options), controller.signal);
       } catch (error) {
         const missing = error instanceof StoredFileUnavailableError;
         const permanent = error && typeof error === "object" && "permanent" in error && error.permanent;
-        if (part.kind === "file" && (missing || (permanent && "code" in error && error.code === 400))) {
+        if (part.kind === "file" && (missing || (permanent && "code" in error && (error.code === 400 || error.code === 413)))) {
           const current = this.deps.store.get(address);
           if (current.delivery) {
             const text = missing ? "Сохранённый файл ответа недоступен. Попросите создать его заново."
-              : "Не удалось доставить один из файлов. Он сохранён в диалоге; попросите отправить его повторно.";
+              : "Не удалось доставить один из файлов. " +
+                (error instanceof TelegramError ? error.fileReason : "Telegram отклонил отправку.") +
+                " Код " + error.code + ". Файл сохранён в диалоге. Попросите отправить его повторно.";
             current.delivery.parts[current.delivery.next] = {kind: "text", text};
             this.deps.store.put(current);
           }
@@ -1143,6 +1180,11 @@ export class BotController implements Bot {
                 Math.min(30000, 1000 * 2 ** Math.min(failures - 1, 5)),
               );
             this.deps.store.put(current);
+            if (part.kind === "file" && snapshot.config.localTelegram && failures === 1 && !controller.signal.aborted) {
+              const reason = error instanceof UnconfirmedDocument ? error.message
+                : error instanceof TelegramError ? error.fileReason : "Не удалось передать сохранённый файл.";
+              await this.safeText(address, reason + " Доставка файла не подтверждена. Файл сохранён, повторю отправку.");
+            }
           }
         }
         return;
@@ -1200,7 +1242,7 @@ export class BotController implements Bot {
       case "help":
         await this.safeText(
           address,
-          OPEN_TOPIC + " Создание и переименование доступны в интерфейсе Telegram. /delete — удалить текущую тему и данные после подтверждения; штатное удаление темы не гарантирует немедленную очистку данных бота. Отправьте текст для Codex или до 10 фото и файлов. Текст задания можно добавить в подписи или отправить отдельным сообщением после материалов. /retry повторяет последнее прерванное задание с вложениями в этой теме. Для получения документа попросите PDF, Word, Excel, презентацию или другой файл; до 10 файлов по 50 МБ. Для создания изображения напишите, например, «Нарисуй кота-космонавта»; образцы присылайте в этот диалог. Действуют возможности модели и лимиты подписки. /new — сброс диалога и материалов; /text — последний ответ текстом; /status — состояние." +
+          OPEN_TOPIC + " Создание и переименование доступны в интерфейсе Telegram. /delete — удалить текущую тему и данные после подтверждения; штатное удаление темы не гарантирует немедленную очистку данных бота. Отправьте текст для Codex или " + (config.localTelegram ? "фото и файлы" : "до 10 фото и файлов") + ". Текст задания можно добавить в подписи или отправить отдельным сообщением после материалов. /retry повторяет последнее прерванное задание с вложениями в этой теме. Для получения документа попросите PDF, Word, Excel, презентацию или другой файл; до 10 файлов" + (config.localTelegram ? "" : " по 50 МБ") + ". Для создания изображения напишите, например, «Нарисуй кота-космонавта»; образцы присылайте в этот диалог. Действуют возможности модели и лимиты подписки. /new — сброс диалога и материалов; /text — последний ответ текстом; /status — состояние." +
             (id === config.ownerId
               ? " /users — список доступа; /model — выбор модели; /broadcast <текст> — объявление одобренным пользователям."
               : ""),
