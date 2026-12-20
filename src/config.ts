@@ -77,8 +77,6 @@ export class FileConfigSource implements ConfigSource {
       allowedUserIds: [...new Set(allowed)],
       databasePath: resolve(env.DATABASE_PATH || "./runtime/bot.sqlite"),
       runtimeDir: resolve(env.RUNTIME_DIR || "./runtime"),
-      maxConcurrentRequests: positive("MAX_CONCURRENT_REQUESTS", 4),
-      requestTimeoutMs: positive("REQUEST_TIMEOUT_MS", 1_200_000),
       pollTimeoutSeconds: positive("POLL_TIMEOUT_SECONDS", 30, 50),
       defaultModel: DEFAULT_MODEL_SELECTION.model,
       defaultEffort: DEFAULT_MODEL_SELECTION.effort,

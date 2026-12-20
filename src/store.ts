@@ -353,6 +353,9 @@ export class SqliteStore {
         CREATE INDEX broadcasts_owner ON broadcasts (owner_id) WHERE unreadable=0;
         CREATE INDEX broadcasts_unreadable ON broadcasts (id) WHERE unreadable=1;
       `);
+      // A blocked queue must not hide deliveries or require scanning every waiting topic.
+      this.db.exec(`CREATE INDEX IF NOT EXISTS dialogues_ready ON dialogues (busy,due_at,user_id,topic_id)
+        WHERE due_at IS NOT NULL AND unreadable=0`);
       const addresses = this.addresses(upgrade ? "TRUE" : "unreadable=1");
       const update = this.db.prepare(`UPDATE dialogues SET
         username=?,busy=?,recover=?,album_at=?,access_work=?,incomplete_delete=?,due_at=?,preview_at=?,unreadable=0
@@ -478,12 +481,13 @@ export class SqliteStore {
       WHERE access_work=1 AND unreadable=0 AND user_id NOT IN (${placeholders})`).all(...allowed) as DialogueRow[];
     return rows.map(addressOf);
   }
-  *scheduledDialogues(kind: "dialogue" | "preview"): Iterable<DialogueAddress & {dueAt: number; waiting?: true}> {
-    const field = kind === "dialogue" ? "due_at" : "preview_at";
-    const rows = this.db.prepare(`SELECT user_id,topic_id,busy,${field} AS due_at FROM dialogues
-      WHERE ${field} IS NOT NULL AND unreadable=0 ORDER BY ${field},user_id,topic_id`)
-      .iterate() as Iterable<DialogueRow & {due_at: number; busy: number}>;
-    for (const row of rows) yield {...addressOf(row), dueAt: row.due_at, ...(!row.busy && kind === "dialogue" ? {waiting: true as const} : {})};
+  *scheduledDialogues(kind: "dialogue" | "queue" | "preview"): Iterable<DialogueAddress & {dueAt: number}> {
+    const field = kind === "preview" ? "preview_at" : "due_at";
+    const filter = kind === "preview" ? "" : kind === "queue" ? "AND busy=0" : "AND busy=1";
+    const rows = this.db.prepare(`SELECT user_id,topic_id,${field} AS due_at FROM dialogues
+      WHERE ${field} IS NOT NULL AND unreadable=0 ${filter} ORDER BY ${field},user_id,topic_id`)
+      .iterate() as Iterable<DialogueRow & {due_at: number}>;
+    for (const row of rows) yield {...addressOf(row), dueAt: row.due_at};
   }
   incompleteDeletions(userId: number): number {
     return (this.db.prepare("SELECT count(*) AS total FROM dialogues WHERE user_id=? AND incomplete_delete=1")
@@ -694,8 +698,6 @@ export class SqliteStore {
         attachmentId === undefined ? {id:requestId,kind:"file"} : {id:requestId,kind:"attachment",fileId:attachmentId});
     } catch (error) {
       if (created.length) this.reclaimFailedWrites(address,storage,created);
-      if (error instanceof Error && "code" in error && error.code === "ENOSPC")
-        throw new ResponseFileError("На диске нет места для нового файла. Прежние материалы сохранены.");
       throw error;
     }
   }

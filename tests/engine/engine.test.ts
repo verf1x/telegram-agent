@@ -132,7 +132,8 @@ test('full multimodal rebuild and large echoed user input fit bounded app-server
  }finally{await engine.close();await rm(runtimeDir,{recursive:true,force:true});}
 });
 
-test('oversized current input fails safely without persisting or silently truncating the task',async()=>{
+test('oversized current input fails safely without persisting or silently truncating the task under memory pressure',async t=>{
+ t.mock.method(process,'availableMemory',()=>256*1024**2);
  const runtimeDir=await mkdtemp(join(tmpdir(),'verfix-engine-test-'));
  const engine=new CodexEngine({runtimeDir,codexCommand:resolve('tests/fixtures/codex.mjs')});
  let persisted=false;
@@ -409,8 +410,8 @@ test('mixed malformed or non-inline results keep verified images ordered and ded
 });
 
 
-test('native image results reject malformed base64, broken PNG chunks and excessive dimensions',async(t)=>{
- for(const scenario of ['url','dataurl','whitespace','invalid','truncated','trailer','signature','crc','dimensions','pixels','zero','object','noncanonical'])await t.test(scenario,async()=>{
+test('native image results reject malformed base64, broken PNG chunks and invalid dimensions',async(t)=>{
+ for(const scenario of ['url','dataurl','whitespace','invalid','truncated','trailer','signature','crc','dimensions','zero','object','noncanonical'])await t.test(scenario,async()=>{
   const runtimeDir=await mkdtemp(join(tmpdir(),'verfix-engine-test-'));
   const engine=new CodexEngine({runtimeDir,codexCommand:resolve('tests/fixtures/codex.mjs')});
   try {
@@ -479,7 +480,8 @@ test('cancellation after native image completion still rejects delivery',async()
  }finally{if(timer)clearTimeout(timer);await engine.close();await rm(runtimeDir,{recursive:true,force:true});}
 });
 
-test('an app-server frame above the bounded native media budget fails safely',async()=>{
+test('an app-server frame above the available memory budget fails safely',async t=>{
+ t.mock.method(process,'availableMemory',()=>512*1024**2);
  const runtimeDir=await mkdtemp(join(tmpdir(),'verfix-engine-test-'));
  const engine=new CodexEngine({runtimeDir,codexCommand:resolve('tests/fixtures/codex.mjs')});
  try {
@@ -630,6 +632,7 @@ test('photo input keeps JPEG bytes and the scoped workspace path even for text-o
 });
 
 test('photo beyond the RPC frame stays accessible alongside a native editing reference',async t=>{
+  t.mock.method(process,'availableMemory',()=>256*1024**2);
   const runtimeDir=await mkdtemp(join(tmpdir(),'verfix-edit-'));
   const engine=new CodexEngine({runtimeDir,codexCommand:resolve('tests/fixtures/codex.mjs')});
   t.after(async()=>{ await engine.close(); await rm(runtimeDir,{recursive:true,force:true}); });
@@ -677,4 +680,24 @@ test('turn/steer binds native IDs and sends the photo with the clarification', {
   assert.equal(expectedTurnId,'turn-1');
   assert.equal(input[0].text,'detail');
   assert.deepEqual(input.at(-1),{type:'image',url:'data:image/jpeg;base64,/9j/'});
+});
+
+test("a turn above the former 24 MiB cap reaches Codex intact",async t=>{
+  const runtimeDir=await mkdtemp(join(tmpdir(),"verfix-large-"));
+  const engine=new CodexEngine({runtimeDir,codexCommand:resolve("tests/fixtures/codex.mjs")});
+  t.after(async()=>{await engine.close();await rm(runtimeDir,{recursive:true,force:true});});
+  const result=await engine.run({userId:1,text:"accept-large-input",history:[{role:"user",text:"x".repeat(25*1024**2)+"HISTORY-END"}],
+    model:"gpt-6.1-sol",effort:"medium",signal:new AbortController().signal,onThread:()=>{}});
+  assert.match(result.text,/history tail: true/);
+});
+
+test("RPC activity renews the silence deadline and a stalled turn is cancelled",{timeout:5000},async t=>{
+  const runtimeDir=await mkdtemp(join(tmpdir(),"verfix-silence-"));
+  const engine=new CodexEngine({runtimeDir,codexCommand:resolve("tests/fixtures/codex.mjs")});
+  t.after(async()=>{await engine.close();await rm(runtimeDir,{recursive:true,force:true});});
+  const timer=globalThis.setTimeout;
+  t.mock.method(globalThis,"setTimeout",(fn,ms,...args)=>timer(fn,ms===1_200_000?500:ms,...args));
+  const base={userId:1,model:"gpt-6.1-sol",effort:"medium",signal:new AbortController().signal,onThread:()=>{}};
+  assert.equal((await engine.run({...base,text:"long-turn"})).text,"done");
+  await assert.rejects(engine.run({...base,text:"silent"}),/cancelled/);
 });

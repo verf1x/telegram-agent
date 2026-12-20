@@ -13,6 +13,7 @@ import {
   ResponseFileError,
   isUserFacingRequestError,
 } from '../contracts.ts';
+import {diskFull,frameBudget} from '../resources.ts';
 import {ActiveWorkspaces} from '../files/active.ts';
 import {connectEnvironment} from './bridge.ts';
 import { InvalidParamsError, Rpc, rejectedPhoto } from './rpc.ts';
@@ -68,7 +69,6 @@ function attachmentInput(attachments:PreparedAttachment[], request?:ModelRequest
   return input;
 }
 
-const TURN_INPUT_BYTES = 23 * 1024 * 1024;
 
 function restoreGeneratedImages(
   request: ModelRequest,
@@ -117,8 +117,7 @@ function requestInput(request:ModelRequest,rebuild:boolean){
   const attachments=request.attachments??[];
   validateAttachments(attachments);
   input.push({type:'text',text:request.text,text_elements:[]},...attachmentInput(attachments,request,photos));
-  // Reserve room for the RPC envelope and scope in the 24 MiB transport cap.
-  const remainingBytes = TURN_INPUT_BYTES - Buffer.byteLength(JSON.stringify(input));
+  const remainingBytes = frameBudget() - 64 * 1024 - Buffer.byteLength(JSON.stringify(input));
   if (remainingBytes < 0) throw new AttachmentError('Слишком большой объём текущего задания для передачи Codex. Сократите запрос или разделите материалы.');
   return (supportsImages:boolean)=>{
     if(!supportsImages) return input;
@@ -190,6 +189,7 @@ function finalAgentText(item: {type?: string; phase?: string | null; text?: stri
 
 export class CodexEngine implements ModelEngine {
   private pool:ActiveWorkspaces|undefined;
+  async releaseIdle(){await this.pool?.pressure();}
   async recover(){await this.pool?.recover();}
   async restrict(allowed:readonly number[]){
     for(const job of this.active.values())if(!allowed.includes(job.user))job.abort.abort();
@@ -371,6 +371,7 @@ export class CodexEngine implements ModelEngine {
     const fileIds:string[]=[];
     let fileError:ResponseFileError|undefined;
     let interrupt: (() => void) | undefined;
+    let silence: NodeJS.Timeout | undefined;
     let stopDeadline: ReturnType<typeof setTimeout> | undefined;
     let removal:Promise<void>|undefined;
     const stopWorker=()=>{
@@ -524,6 +525,7 @@ export class CodexEngine implements ModelEngine {
         if(f.params?.threadId!==nativeId)return;
         if(!turnId){events.push(f);return;}
         if(f.params.turnId!==undefined&&f.params.turnId!==turnId)return;
+        silence?.refresh();
         if(f.method==='item/started'&&f.params.turnId===turnId){
           const item=f.params.item;
           if(item?.type==='agentMessage'&&item.phase==='final_answer'&&typeof item.id==='string')streamedItems.add(item.id);
@@ -591,8 +593,11 @@ export class CodexEngine implements ModelEngine {
           return error instanceof InvalidParamsError ? 'unavailable' : 'unknown';
         }
       });
+      // A progressing turn has no deadline. Disconnect a silent app-server.
+      silence=setTimeout(()=>abort.abort(),20*60_000);
       const turn=await completed;
       await Promise.allSettled(exportsPending);
+      clearTimeout(silence);
       if(abort.signal.aborted)throw new Error('Request cancelled');
       if(selectionPath && !checkpoint.hasExportTool && turn.status==='completed'){
         try {
@@ -614,10 +619,11 @@ export class CodexEngine implements ModelEngine {
       reusable=!incomplete && rpc.alive;
       return {text:answer,threadId:id,images,fileIds,...(incomplete ? {incomplete:true} : {})};
     } catch (error) {
-      if (!abort.signal.aborted && isUserFacingRequestError(error)) throw error;
+      if (diskFull(error) || (!abort.signal.aborted && isUserFacingRequestError(error))) throw error;
       throw new Error(abort.signal.aborted ? 'Request cancelled' : 'Codex request failed');
     }
     finally {
+      clearTimeout(silence);
       clearTimeout(stopDeadline);
       abort.signal.removeEventListener('abort',stopWorker);
       request.signal.removeEventListener('abort',cancel);

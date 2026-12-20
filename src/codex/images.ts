@@ -1,4 +1,4 @@
-import { GENERATED_IMAGE_LIMITS,ImageGenerationError } from '../contracts.ts';
+import { ImageGenerationError } from '../contracts.ts';
 
 const invalid=()=>new ImageGenerationError('Не удалось получить корректное изображение от Codex. Попробуйте повторить запрос.');
 const crcTable=Uint32Array.from({length:256},(_,n)=>{let c=n;for(let bit=0;bit<8;bit++)c=c&1?0xedb88320^(c>>>1):c>>>1;return c>>>0;});
@@ -21,7 +21,7 @@ export function nativePng(result:unknown):Buffer {
       if(header||length!==13)throw invalid();
       const width=bytes.readUInt32BE(offset+8),height=bytes.readUInt32BE(offset+12),depth=bytes[offset+16]!;color=bytes[offset+17]!;
       const depths:Record<number,number[]>={0:[1,2,4,8,16],2:[8,16],3:[1,2,4,8],4:[8,16],6:[8,16]};
-      if(!width||!height||width>GENERATED_IMAGE_LIMITS.dimension||height>GENERATED_IMAGE_LIMITS.dimension||width*height>GENERATED_IMAGE_LIMITS.pixels||!depths[color]?.includes(depth)||bytes[offset+18]!==0||bytes[offset+19]!==0||bytes[offset+20]!>1)throw invalid();
+      if(!width||!height||width>0x7fffffff||height>0x7fffffff||!depths[color]?.includes(depth)||bytes[offset+18]!==0||bytes[offset+19]!==0||bytes[offset+20]!>1)throw invalid();
       header=true;
     }else if(kind==='PLTE'){
       if(palette||data||color===0||color===4||!length||length>768||length%3)throw invalid();palette=true;

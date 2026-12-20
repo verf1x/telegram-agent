@@ -1,3 +1,4 @@
+import { frameBudget } from '../resources.ts';
 import { PhotoInputError } from '../contracts.ts';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 
@@ -23,13 +24,14 @@ export class Rpc {
     this.child=spawn(command,['app-server','--listen','stdio://','--strict-config'],{cwd,env,stdio:'pipe'});
     // A summary can contain native artwork plus echoed user inputs and tool results.
     // Accumulate fragments once; repeatedly scanning a growing base64 frame is quadratic.
-    const frameLimit=64*1024*1024;
+    let frameLimit=0;
     let fragments:string[]=[],frameBytes=0;
     this.child.stdout.setEncoding('utf8');
     this.child.stdout.on('data',(chunk:string)=>{
       let offset=0;
       while(offset<chunk.length){
         const newline=chunk.indexOf('\n',offset),end=newline<0?chunk.length:newline;
+        if(!frameBytes)frameLimit=frameBudget();
         const fragment=chunk.slice(offset,end);frameBytes+=Buffer.byteLength(fragment);
         if(frameBytes>frameLimit){this.stop();return;}
         fragments.push(fragment);
@@ -60,7 +62,7 @@ export class Rpc {
   send(frame:Frame){
     if(this.stopped)throw new Error('Codex unavailable');
     const serialized=JSON.stringify(frame)+'\n';
-    if(Buffer.byteLength(serialized)>24*1024*1024)throw new Error('Codex payload too large');
+    if(Buffer.byteLength(serialized)>frameBudget())throw new Error('Codex payload too large');
     this.child.stdin.write(serialized);
   }
   request(method:string,params:any,timeout=30000):Promise<any>{

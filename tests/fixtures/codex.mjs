@@ -88,6 +88,16 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
   }
   send({id:x.id,result:{turn:{id:'turn-1'}}});
   if(text==='inspect-steer')return;
+  if(text==='silent'){
+   setInterval(()=>send({method:'item/started',params:{threadId:'unrelated',turnId:'other',item:{type:'webSearch',id:'s'}}}),100);
+   return;
+  }
+  if(text==='long-turn'){
+   const threadId=x.params.threadId;
+   for(let i=1;i<=6;i++)setTimeout(()=>send({method:'item/started',params:{threadId,turnId:'turn-1',item:{type:'webSearch',id:String(i)}}}),100*i);
+   setTimeout(()=>send({method:'turn/completed',params:{threadId,turn:{id:'turn-1',status:'completed',items:[{id:'a',type:'agentMessage',phase:'final_answer',text:'done'}]}}}),750);
+   return;
+  }
   if(text==='reject-photo'){
    send({method:'turn/completed',params:{threadId:x.params.threadId,turn:{id:'turn-1',status:'failed',error:{codexErrorInfo:'badRequest',message:'Invalid image: SECRET'}}}});
    return;
@@ -182,7 +192,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
    if(scenario==='missing-result')items=[{...image(),result:''}];
    if(scenario==='too-many')items=Array.from({length:5},(_,index)=>image('image-'+index));
    if(scenario==='four')items=Array.from({length:4},(_,index)=>image('image-'+index));
-   const malformed={url:'https://example.invalid/SECRET',dataurl:'data:image/png;base64,'+image().result,whitespace:image().result+'\n',invalid:'a===',truncated:Buffer.from(image().result,'base64').subarray(0,-1).toString('base64'),trailer:Buffer.concat([Buffer.from(image().result,'base64'),Buffer.from('x')]).toString('base64'),signature:Buffer.alloc(78).toString('base64'),crc:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jhH8AAAAASUVORK5CYII=',dimensions:dimensions(8193,1).toString('base64'),pixels:dimensions(8192,8192).toString('base64'),zero:dimensions(0,1).toString('base64'),object:{result:image().result},noncanonical:paddedPng(100).toString('base64').slice(0,-3)+'h=='};
+   const malformed={url:'https://example.invalid/SECRET',dataurl:'data:image/png;base64,'+image().result,whitespace:image().result+'\n',invalid:'a===',truncated:Buffer.from(image().result,'base64').subarray(0,-1).toString('base64'),trailer:Buffer.concat([Buffer.from(image().result,'base64'),Buffer.from('x')]).toString('base64'),signature:Buffer.alloc(78).toString('base64'),crc:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jhH8AAAAASUVORK5CYII=',dimensions:dimensions(0x80000000,1).toString('base64'),pixels:dimensions(8192,8192).toString('base64'),zero:dimensions(0,1).toString('base64'),object:{result:image().result},noncanonical:paddedPng(100).toString('base64').slice(0,-3)+'h=='};
    if(scenario.startsWith('malformed-'))items=[{...image(),result:malformed[scenario.slice('malformed-'.length)]}];
    if(['max-budget','total-limit','image-limit'].includes(scenario)){
     const sizes=scenario==='max-budget'?[8000000,8000000,8000000]:scenario==='total-limit'?[8000000,8000000,8000001]:[12000001];

@@ -76,11 +76,6 @@ export class ModelContextError extends AttachmentError {
   }
 }
 
-export const GENERATED_IMAGE_LIMITS = {
-  dimension: 8192,
-  pixels: 64_000_000,
-} as const;
-
 /** Only fixed, application-owned messages may be exposed to Telegram. */
 export class ImageGenerationError extends Error {
   constructor(message: string) { super(message); this.name = "ImageGenerationError"; }
@@ -247,6 +242,7 @@ export interface ModelResponse {
 }
 
 export interface ModelEngine {
+  releaseIdle?(): Promise<void>;
   restrict?(allowed:readonly number[]):Promise<void>;
   run(request: ModelRequest): Promise<ModelResponse>;
   restoreStoppedThread?(threadId: string, requestId: string, address: DialogueAddress): Promise<boolean>;
@@ -265,8 +261,6 @@ export interface BotConfig {
   allowedUserIds: UserId[];
   databasePath: string;
   runtimeDir: string;
-  maxConcurrentRequests: number;
-  requestTimeoutMs: number;
   pollTimeoutSeconds: number;
   defaultModel: typeof DEFAULT_MODEL_SELECTION.model;
   defaultEffort: typeof DEFAULT_MODEL_SELECTION.effort;

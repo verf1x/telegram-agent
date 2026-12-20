@@ -1,3 +1,4 @@
+import {frameBudget} from '../resources.ts';
 import {spawn} from 'node:child_process';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -135,7 +136,7 @@ export class IsolatedWorkspace {
   async readSelection(path:string,signal:AbortSignal):Promise<unknown>{
     if(!/^\/work\/\.export-[a-f0-9-]{36}\.json$/.test(path))throw new Error('Invalid selection');
     await this.ensure(signal);
-    const result=await this.docker(['exec',this.name,'/usr/local/bin/python','-I','-c',exporter,path,'selection'],signal,24*1024*1024);
+    const result=await this.docker(['exec',this.name,'/usr/local/bin/python','-I','-c',exporter,path,'selection'],signal,frameBudget());
     if(result.code===3)return undefined;
     if(result.code!==0)throw new ResponseFileError('Не удалось прочитать список файлов для отправки.');
     return JSON.parse(result.bytes.toString('utf8'));
@@ -150,11 +151,16 @@ export class IsolatedWorkspace {
       child.once('error',()=>resolve(false));
       child.once('close',code=>resolve(code===0));
     });
+    const stalled=setTimeout(()=>child.kill('SIGKILL'),130_000);
     try {
-      yield* child.stdout;
+      for await(const chunk of child.stdout){
+        stalled.refresh();
+        yield chunk;
+      }
       signal.throwIfAborted();
       if (!await completed) throw new ResponseFileError('Не удалось получить файл. Проверьте путь, ссылки и завершение записи.');
     } finally {
+      clearTimeout(stalled);
       if(child.exitCode===null) child.kill('SIGKILL');
     }
   }

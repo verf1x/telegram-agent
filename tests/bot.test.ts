@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { FileConfigSource } from "../src/config.ts";
 import { openLocalStore, SqliteStore } from "../src/store.ts";
 import { AttachmentError, PhotoInputError, ImageGenerationError, ModelContextError, ModelSelectionError } from "../src/contracts.ts";
+import { hostResources } from "../src/resources.ts";
 import { createBot } from "../src/bot.ts";
 import { TelegramError, UnconfirmedDocument } from "../src/telegram/transport.ts";
 import type {
@@ -33,7 +34,7 @@ test("file configuration applies access changes only when a process starts", asy
   assert.deepEqual(restarted.snapshot().config.allowedUserIds, [3]);
 });
 
-function fixture(t: any, openStore = (path: string) => new SqliteStore(path)) {
+function fixture(t: any, openStore = (path: string) => new SqliteStore(path), liveResources = false) {
   const dir = mkdtempSync(join(tmpdir(), "verfix-bot-"));
   const env = join(dir, ".env");
   const configText = (allowed = "2", extra = "") =>
@@ -103,7 +104,13 @@ function fixture(t: any, openStore = (path: string) => new SqliteStore(path)) {
     health: async () => ({ available: true }),
     close: async () => {},
   };
-  let bot = createBot({ config, store, engine, telegram });
+  const host = {memory: 16 * 1024**3, disk: 10 * 1024**3, cpuBusy: false};
+  let probes = 0;
+  const resources = (config) => {
+    probes++;
+    return liveResources ? hostResources(config) : host;
+  };
+  let bot = createBot({ config, store, engine, telegram, resources });
   t.after(async () => {
     await bot.shutdown();
     store.close();
@@ -123,7 +130,7 @@ function fixture(t: any, openStore = (path: string) => new SqliteStore(path)) {
   });
   return {
     dir,
-    configText,
+    host, configText, get probes() {return probes;},
     writeConfig,
     sent,
     requests,
@@ -140,7 +147,7 @@ function fixture(t: any, openStore = (path: string) => new SqliteStore(path)) {
       await bot.shutdown();
       store.close();
       store = openStore(join(dir, "db.sqlite"));
-      bot = createBot({ config, store, engine, telegram });
+      bot = createBot({ config, store, engine, telegram, resources });
       await bot.recover();
       await bot.drain();
     },
@@ -445,18 +452,26 @@ test("an unavailable model error reaches the approved user and their completed t
   assert.equal(f.sent.at(-1)!.text, "answer continue");
 });
 
-test("a request timing out before Codex opens the thread preserves the completed dialogue", async (t) => {
+test("an active turn continues past the former request deadline", async (t) => {
   const f = fixture(t);
   await f.bot.handleUpdate(f.update(2, "first answer"));
   await f.bot.drain();
   const run = f.engine.run;
   f.writeConfig(f.configText("2", "REQUEST_TIMEOUT_MS=20"));
   await new Promise((resolve) => setTimeout(resolve, 60));
-  f.engine.run = async () => new Promise(() => {});
-
+  t.mock.timers.enable({apis:["setTimeout"]});
+  let finish!: () => void;
+  f.engine.run = async request => {
+    await new Promise<void>(resolve => { finish = resolve; });
+    return run(request);
+  };
   await f.bot.handleUpdate(f.update(2, "catalog waits"));
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(1_200_001);
+  finish();
   await f.bot.drain();
-  assert.match(f.sent.at(-1)!.text, /Время обработки/);
+  assert.match(f.sent.at(-1)!.text, /answer catalog waits/);
+  t.mock.timers.reset();
 
   f.engine.run = run;
   await f.bot.handleUpdate(f.update(2, "continue"));
@@ -1342,17 +1357,17 @@ test("a busy user's new files belong only to their queued task", async (t) => {
   assert.ok(f.sent.some(m => /очереди/i.test(m.text)));
 });
 
-test("the request deadline also bounds an unresponsive attachment download", async (t) => {
+test("a separate deadline bounds an unresponsive cloud attachment download", async (t) => {
   const f = fixture(t);
-  f.writeConfig(f.configText("2", "REQUEST_TIMEOUT_MS=20"));
-  await new Promise((resolve) => setTimeout(resolve, 60));
+  const timeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal,"timeout",(ms:number) => timeout(ms===60000 ? 20 : ms));
   let signal: AbortSignal | undefined;
   f.telegram.downloadFile = async (_id, _max, abortSignal) => { signal = abortSignal; return new Promise(() => {}); };
   await f.bot.handleUpdate(fileUpdate(f.update(2, ""), "slow.txt", "Read"));
   await f.bot.drain();
   assert.equal(signal?.aborted, true);
   assert.equal(f.requests.length, 0);
-  assert.match(f.sent.at(-1)!.text, /Время обработки/i);
+  assert.match(f.sent.at(-1)!.text, /загрузить/i);
 });
 
 test("an explicit retry after a Telegram outage uses the original text and saved files only in its topic", async (t) => {
@@ -1459,9 +1474,9 @@ test("a model attachment error can be retried explicitly after switching models"
   assert.equal(f.requests[0].attachments[0].name, "notes.txt");
 });
 
-test("a captioned album waits until a global slot becomes available", async (t) => {
+test("a captioned album waits for memory reserved by an active request", async (t) => {
   const f = fixture(t);
-  f.writeConfig(f.configText("2", "MAX_CONCURRENT_REQUESTS=1"));
+  f.host.memory = 1024**3;
   await new Promise((resolve) => setTimeout(resolve, 60));
   f.telegram.downloadFile = async () => new Uint8Array(4);
   const original = f.engine.run;
@@ -1940,18 +1955,18 @@ test('an exported file in an interrupted request is delivered on recovery withou
  assert.deepEqual(sent,['ready.csv']);assert.equal(f.requests.length,0);
 });
 
-test('a timed-out turn delivers all twelve selected files',async(t)=>{
- const f=fixture(t);f.writeConfig(f.configText('2','REQUEST_TIMEOUT_MS=250'));
+test('a failed operation delivers all twelve selected files',async(t)=>{
+ const f=fixture(t);
  await new Promise(r=>setTimeout(r,60));
  const sent:string[]=[];
  f.telegram.sendFile=async(chatId,file)=>{sent.push(file.name);return sent.length;};
  f.engine.run=async(request)=>{
   for(let n=0;n<12;n++)await request.onFile!({name:n+'.csv',mime:'text/csv',bytes:Buffer.from('ready')});
-  return new Promise(()=>{});
+  throw new Error("RPC deadline");
  };
  await f.bot.handleUpdate(f.update(2,'create files'));
  await f.bot.drain();
- assert.equal(sent.length,12);assert.ok(f.sent.some(message=>message.text.includes('Время обработки')));
+ assert.equal(sent.length,12);assert.ok(f.sent.some(message=>message.text.includes('Готова только часть')));
 });
 
 test('legacy quota settings do not discard selected images',async(t)=>{
@@ -3009,7 +3024,7 @@ test("revoked preparation cannot block the next grant or resurrect a deleted top
   assert.equal(f.store.findDialogue({userId:2,topicId:10}),undefined);
 });
 
-test("steer reserves one waiting task across double clicks and commits acceptance once", async t => {
+test("steer reserves one waiting task across double clicks and commits acceptance once under memory pressure", async t => {
   const f=fixture(t);
   const ack=Promise.withResolvers<"accepted">();
   const finish=Promise.withResolvers<void>();
@@ -3021,6 +3036,7 @@ test("steer reserves one waiting task across double clicks and commits acceptanc
     return run(r);
   };
   await f.bot.handleUpdate(f.update(2,"A"));
+  f.host.memory = 1024;
   await f.bot.handleUpdate(f.update(2,"B"));
   const button=queueButton(f,"Уточнить текущее");
   for(const topic of [11,10,10])await f.bot.handleUpdate(repeatPress(f,button,2,topic));
@@ -3034,6 +3050,32 @@ test("steer reserves one waiting task across double clicks and commits acceptanc
   await f.bot.drain();
   assert.deepEqual(f.requests.map(r=>r.text),["A"]);
   assert.match(f.store.get(2,10).history[0]!.text,/A.*B/s);
+});
+
+test("disk full during clarification preserves the queued file and warns the owner", async t=>{
+  const f=fixture(t,openLocalStore);
+  f.telegram.downloadFile=async()=>Buffer.from("note");
+  f.store.saveAttachment=()=>{throw Object.assign(new Error("storage"),{code:"ENOSPC"});};
+  const finish=Promise.withResolvers<void>();
+  const run=f.engine.run;
+  let steered=false;
+  f.engine.run=async r=>{
+    r.onTurn?.(async()=>{steered=true;return "accepted";});
+    await finish.promise;
+    return run(r);
+  };
+  await f.bot.handleUpdate(f.update(2,"A"));
+  await f.bot.handleUpdate(fileUpdate(f.update(2,""),"doc.txt","B"));
+  await f.bot.handleUpdate(repeatPress(f,queueButton(f,"Уточнить текущее")));
+  await new Promise(resolve=>setImmediate(resolve));
+  finish.resolve();
+  await f.bot.drain();
+  assert.equal(steered,false);
+  const queued=f.store.get(2,10).queue?.[0];
+  assert.equal(queued?.steer,"separate");
+  assert.equal(queued?.attachments?.[0]?.name,"doc.txt");
+  assert.ok(f.sent.some(m=>m.chatId===2 && /нет места/.test(m.text)));
+  assert.equal(f.sent.filter(m=>m.chatId===1 && /диск/.test(m.text)).length,1);
 });
 
 test("steer adds a document to the mounted view and keeps it for history", async t=>{
@@ -3251,4 +3293,177 @@ test("steer keeps a streamed document reserved when the answer precedes the RPC 
   assert.deepEqual(downloads,["doc.txt"]);
   assert.equal(f.store.get(2,10).queue,undefined);
   assert.equal(f.store.get(2,10).history[0]?.materials?.[0]?.name,"doc.txt");
+});
+
+test("resource pressure frees idle workspaces before resuming the durable queue", async t => {
+  const f = fixture(t);
+  f.host.memory = 1024;
+  let releases = 0;
+  f.engine.releaseIdle = async () => { releases++; };
+  await f.bot.handleUpdate(f.update(2,"saved"));
+  await f.bot.drain();
+  assert.equal(f.requests.length,0);
+  assert.equal(releases,1);
+  await f.reopen();
+  assert.equal(f.store.get(2,10).queue?.[0].text,"saved");
+  f.host.memory = 8 * 1024**3;
+  await new Promise(resolve => setTimeout(resolve,1250));
+  await f.bot.drain();
+  assert.deepEqual(f.requests.map(r => r.text),["saved"]);
+  const idle = f.probes;
+  await new Promise(resolve => setTimeout(resolve,1100));
+  assert.equal(f.probes,idle);
+  assert.equal(f.requests.length,1);
+});
+
+test("low disk warns once and full disk preserves queued work and older files", async t => {
+  const f = fixture(t,openLocalStore);
+  const a = {userId:2,topicId:10};
+  const old = f.store.saveFile(a,{name:"old",mime:"text/plain",bytes:Buffer.from("keep")});
+  f.host.disk = 100_000;
+  for (const text of ["one","two"]) {
+    await f.bot.handleUpdate(f.update(2,text));
+    await f.bot.drain();
+  }
+  const warnings = () => f.sent.filter(m => m.chatId === 1 && /диск/i.test(m.text));
+  assert.equal(warnings().length,1);
+  f.host.disk = 0;
+  await f.bot.handleUpdate(f.update(2,"three"));
+  await f.bot.drain();
+  assert.ok(f.sent.some(m => m.chatId === 2 && /нет места/i.test(m.text)));
+  assert.equal(f.requests.length,2);
+  assert.equal(warnings().length,1);
+  f.host.disk = 5 * 1024**3;
+  await f.reopen();
+  assert.equal(f.requests[2].text,"three");
+  assert.equal(Buffer.from(f.store.readFile(a,old.id)).toString(),"keep");
+});
+
+test("ENOSPC during a stream keeps the first attachment for retry",async t=>{
+  const f=fixture(t,openLocalStore);
+  f.writeConfig(f.configText("2","TELEGRAM_LOCAL_URL=http://127.0.0.1:8081\nTELEGRAM_FILES_DIR=/tmp/telegram"));
+  f.telegram.downloadStream=async function*(id){
+    yield Buffer.from(id);
+    if(id==="second") throw Object.assign(new Error("private"),{code:"ENOSPC"});
+  };
+  await f.bot.handleUpdate(fileUpdate(f.update(2,""),"first"));
+  await f.bot.handleUpdate(fileUpdate(f.update(2,""),"second","read"));
+  await f.bot.drain();
+  assert.ok(f.sent.some(m=>m.chatId===2 && /нет места.*retry/.test(m.text)));
+  assert.equal(f.sent.filter(m=>m.chatId===1 && /диск/i.test(m.text)).length,1);
+  await f.reopen();
+  const a={userId:2,topicId:10};
+  assert.equal(Buffer.from(f.store.readFile(a,f.store.listFiles(a)[0].id)).toString(),"first");
+});
+
+test("six concurrent topics run with enough memory and one failure stays local",async t=>{
+  const f=fixture(t);
+  f.writeConfig(f.configText("2","MAX_CONCURRENT_REQUESTS=1"));
+  const hold=Promise.withResolvers<void>();
+  f.engine.run=async r=>{
+    f.requests.push(r);
+    await hold.promise;
+    if(r.topicId===10) throw new Error("worker OOM");
+    return {text:"ok",threadId:"thread-"+r.topicId,images:[]};
+  };
+  for(let n=10;n<16;n++){
+    const u=f.update(2,"topic "+n);
+    u.message!.message_thread_id=n;
+    await f.bot.handleUpdate(u);
+  }
+  await new Promise(resolve=>setImmediate(resolve));
+  const active=f.requests.length;
+  hold.resolve();
+  await f.bot.drain();
+  assert.equal(active,6);
+  assert.equal(f.sent.filter(m=>m.text==="ok").length,5);
+});
+
+test("SQLITE_FULL after Codex returns never replays the turn or loses its queue",async t=>{
+  const f=fixture(t);
+  const gate=Promise.withResolvers<void>();
+  f.engine.run=async r=>{
+    f.requests.push(r);
+    await gate.promise;
+    return {text:"ok",threadId:"first",images:[]};
+  };
+  await f.bot.handleUpdate(f.update(2,"active"));
+  await f.bot.handleUpdate(f.update(2,"waiting"));
+  await new Promise(resolve=>setImmediate(resolve));
+  const put=f.store.put.bind(f.store);
+  f.store.put=()=>{throw Object.assign(new Error("full"),{code:"ERR_SQLITE_ERROR",errcode:13});};
+  gate.resolve();
+  await f.bot.drain();
+  f.store.put=put;
+  await new Promise(resolve=>setTimeout(resolve,1250));
+  await f.bot.drain();
+  await f.reopen();
+  assert.equal(f.store.get(2,10).request?.phase,"unknown");
+  assert.equal(f.store.get(2,10).queue?.[0].text,"waiting");
+  assert.equal(f.requests.length,1);
+  assert.ok(f.sent.some(m=>m.chatId===2 && m.text.includes("нет места")));
+});
+
+
+if (process.env.VERFIX_MEASURE_RESOURCES) test("measure resource scheduling",{timeout:30000}, async t=>{
+  const f=fixture(t,openLocalStore,true);
+  f.writeConfig(f.configText("2","TELEGRAM_LOCAL_URL=http://127.0.0.1:8081\nTELEGRAM_FILES_DIR=/tmp/telegram"));
+  const writing=Promise.withResolvers<void>();
+  const short=Promise.withResolvers<void>();
+  const block=Buffer.alloc(1024**2,1);
+  f.telegram.downloadStream=async function*(){
+    for(let i=0;i<128;i++){
+      if(i===8)writing.resolve();
+      yield block;
+    }
+  };
+  const send=f.telegram.sendPart;
+  f.telegram.sendPart=async (...args)=>{
+    const id=await send(...args);
+    if(args[2]?.message_thread_id===11)short.resolve();
+    return id;
+  };
+  const heavy=fileUpdate(f.update(2,""),"heavy","read");
+  heavy.message!.document!.file_size=128*1024**2;
+  await f.bot.handleUpdate(heavy);
+  await writing.promise;
+  const quick=f.update(2,"short");
+  quick.message!.message_thread_id=11;
+  const start=performance.now();
+  await f.bot.handleUpdate(quick);
+  await short.promise;
+  const latencyMs=performance.now()-start;
+  assert.equal(f.requests[0].text,"short");
+  await f.bot.drain();
+  const probes=f.probes;
+  const cpu=process.cpuUsage();
+  const rss=process.memoryUsage.rss();
+  await new Promise(resolve=>setTimeout(resolve,3000));
+  const idle=process.cpuUsage(cpu);
+  console.log({latencyMs,peakKiB:process.resourceUsage().maxRSS,rss,idleCpuUs:idle.user+idle.system,probes:f.probes-probes});
+  assert.equal(f.probes,probes);
+});
+
+test("CPU pressure delays work until idle cleanup completes",async t=>{
+  const f=fixture(t);
+  const cleanup=Promise.withResolvers<void>();
+  f.host.cpuBusy=true;
+  f.engine.releaseIdle=()=>cleanup.promise;
+  await f.bot.handleUpdate(f.update(2,"wait"));
+  f.host.cpuBusy=false;
+  await f.bot.handleUpdate(f.update(1,"also wait"));
+  assert.equal(f.requests.length,0);
+  cleanup.resolve();
+  await f.bot.drain();
+  assert.equal(f.requests.length,2);
+});
+
+test("ENOSPC while saving a generated image explains the failure to its topic",async t=>{
+  const f=fixture(t);
+  f.engine.run=async()=>({text:"ready",threadId:"result",images:[{name:"image.png",mime:"image/png",bytes:generatedPng}]});
+  f.store.saveResponseImage=()=>{throw Object.assign(new Error("private"),{code:"ENOSPC"});};
+  await f.bot.handleUpdate(f.update(2,"draw"));
+  await f.bot.drain();
+  assert.ok(f.sent.some(m=>m.chatId===2 && m.options?.message_thread_id===10 && /нет места/.test(m.text)));
+  assert.equal(f.sent.filter(m=>m.chatId===1 && /диск/.test(m.text)).length,1);
 });
