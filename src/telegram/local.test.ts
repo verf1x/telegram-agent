@@ -134,3 +134,24 @@ test('getFile explains a refusal without exposing the remote description',async 
     for await(const _ of api.downloadStream('id')) assert.fail();
   },(error:Error)=>/размер/i.test(error.message)&&!error.message.includes('secret'));
 });
+
+test('local HTTP accepts large documents and confirms PNG fallback by size',async t=>{
+  const bytes=Buffer.alloc(51*chunk.length);
+  bytes.write('89504e470d0a1a0a','hex');
+  bytes.writeUInt32BE(200,16);
+  bytes.writeUInt32BE(8000,20);
+  let count=0;
+  const {api}=await fixture(t,async(req,res)=>{
+    assert.equal(req.url,'/bot123:secret/sendDocument');
+    let size=0;
+    for await(const part of req) size+=part.length;
+    assert.ok(size>bytes.length);
+    const file_size=++count===2 ? bytes.length-1 : bytes.length;
+    res.end(JSON.stringify({ok:true,result:{message_id:count,document:{file_size}}}));
+  });
+  const file={name:'large.png',mime:'image/png',bytes};
+  assert.equal(await api.sendFile(2,file),1);
+  const image={kind:'image' as const,name:file.name,mime:file.mime,base64:bytes.toString('base64')};
+  await assert.rejects(api.sendPart(2,image),/не подтвердил/);
+  assert.equal(await api.sendPart(2,image),3);
+});

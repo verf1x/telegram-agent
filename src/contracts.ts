@@ -63,6 +63,10 @@ export class AttachmentError extends Error {
   constructor(message: string) { super(message); this.name = "AttachmentError"; }
 }
 
+export class PhotoInputError extends AttachmentError {
+  constructor() { super("Codex не принял фото напрямую. При повторе фото будет доступно через папку материалов."); }
+}
+
 export class AttachmentFileError extends AttachmentError {}
 
 export class ModelContextError extends AttachmentError {
@@ -126,7 +130,7 @@ export interface StreamFile { chunks: AsyncIterable<Uint8Array>; name: string; m
 export interface GeneratedFile { bytes: Uint8Array; name: string; mime: string; }
 export interface MaterialReference { id: string; name: string; }
 export interface DialogueFile extends MaterialReference { mime: string; size: number; prepared?: true; }
-export const RESPONSE_FILE_LIMITS = { fileBytes: 50_000_000 } as const;
+export const RESPONSE_FILE_LIMITS = { fileBytes: 50_000_000, photoBytes: 10 * 1024 * 1024 } as const;
 export class ResponseFileError extends Error {
   constructor(message: string) { super(message); this.name = "ResponseFileError"; }
 }

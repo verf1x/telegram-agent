@@ -5,12 +5,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FileConfigSource } from "../src/config.ts";
 import { openLocalStore, SqliteStore } from "../src/store.ts";
-import { AttachmentError, ImageGenerationError, ModelContextError, ModelSelectionError } from "../src/contracts.ts";
+import { AttachmentError, PhotoInputError, ImageGenerationError, ModelContextError, ModelSelectionError } from "../src/contracts.ts";
 import { createBot } from "../src/bot.ts";
 import { TelegramError, UnconfirmedDocument } from "../src/telegram/transport.ts";
 import type {
   ConfigSnapshot,
   ModelEngine,
+  ModelRequest,
   TelegramTransport,
   OutgoingPart,
   TelegramUpdate,
@@ -978,6 +979,12 @@ test("revocation during image generation permanently cancels all output while gr
   assert.equal(f.sent.at(-1)!.text, "continued");
 });
 
+function originalText(request:ModelRequest,index=0):string {
+  const id=request.attachments?.[index]?.originalFileId;
+  assert.ok(id && request.readFile);
+  return Buffer.from(request.readFile(id)).toString();
+}
+
 function fileUpdate(update: TelegramUpdate, name = "notes.txt", caption?: string, album?: string): TelegramUpdate {
   delete update.message!.text;
   update.message!.document = { file_id: name, file_name: name, mime_type: "text/plain", file_size: 4 };
@@ -1001,7 +1008,7 @@ test("files wait for a task and pending materials survive restart without a mode
   await f.bot.handleUpdate(f.update(2, "Explain my notes"));
   await f.bot.drain();
   assert.deepEqual(downloads, ["notes.txt"]);
-  assert.equal(Buffer.from(f.requests[0].readFile(f.requests[0].attachments[0].originalFileId)).toString(),"note");
+  assert.equal(originalText(f.requests[0]),"note");
   assert.equal(f.requests[0].text, "Explain my notes");
 });
 
@@ -1715,7 +1722,7 @@ test('pending files, albums and fresh model defaults are scoped to topics',async
   assert.equal(f.requests.at(-1).attachments,undefined);
   await f.bot.handleUpdate(topic('work',11));await f.bot.drain();
   assert.equal(f.requests.at(-1).model,'chosen-model');
-  assert.equal(Buffer.from(f.requests.at(-1).readFile(f.requests.at(-1).attachments[0].originalFileId)).toString(),'PRIVATE-WORK');
+  assert.equal(originalText(f.requests.at(-1)),'PRIVATE-WORK');
   await f.reopen();
   assert.equal(f.store.get(1,11).selection?.model,'chosen-model');
   assert.equal(f.store.get(1,12).selection,undefined);
@@ -2706,7 +2713,7 @@ test('local Telegram also streams small originals without a preview',async t=>{
   await f.bot.handleUpdate(fileUpdate(f.update(2,""),"small.txt","read"));
   await f.bot.drain();
   assert.equal(f.requests[0].attachments[0].text,"");
-  assert.equal(Buffer.from(f.requests[0].readFile(f.requests[0].attachments[0].originalFileId)).toString(),"note");
+  assert.equal(originalText(f.requests[0]),"note");
 });
 
 test('unconfirmed local document stays in the outbox until a successful retry',async t=>{
@@ -2732,4 +2739,46 @@ test('unconfirmed local document stays in the outbox until a successful retry',a
   await f.bot.drain();
   assert.deepEqual(received,['ready','ready']);
   assert.equal(f.store.get(address).delivery,undefined);
+});
+
+test('retry after a rejected photo uses only the saved workspace original across restart',async t=>{
+  const f=fixture(t);
+  const bytes=readFileSync(new URL('./fixtures/attachments/question.jpg',import.meta.url));
+  let downloads=0;
+  f.telegram.downloadFile=async()=>{downloads++;return bytes;};
+  const photo=f.update(2,'');
+  delete photo.message!.text;
+  photo.message!.photo=[{file_id:'large',width:200,height:8000}];
+  photo.message!.caption='Edit the photo';
+  const run=f.engine.run;
+  f.engine.run=async()=>{throw new PhotoInputError();};
+  await f.bot.handleUpdate(photo);
+  await f.bot.drain();
+  assert.match(f.sent.at(-1)!.text,/Codex.*фото.*\/retry/);
+  f.engine.run=run;
+  await f.reopen();
+  await f.bot.handleUpdate(f.update(2,'/retry'));
+  await f.bot.drain();
+  assert.equal(downloads,1);
+  const request=f.requests[0];
+  assert.ok(!request.attachments[0].photo);
+  assert.deepEqual(Buffer.from(request.readFile(request.attachments[0].originalFileId)),bytes);
+});
+
+test('large PNG delivery uses a disk-backed document instead of an inline outbox copy',async t=>{
+  const f=fixture(t,openLocalStore);
+  f.writeConfig(f.configText('2','TELEGRAM_LOCAL_URL=http://127.0.0.1:8081\nTELEGRAM_FILES_DIR=/tmp/telegram'));
+  const bytes=Buffer.alloc(11*1024*1024);
+  generatedPng.copy(bytes);
+  f.engine.run=async()=>({text:'result',threadId:'thread',images:[{name:'large.png',mime:'image/png',bytes}]});
+  const sent:string[]=[];
+  f.telegram.sendStoredFile=async(_,file)=>{
+    assert.equal(file.blob.size,bytes.length);
+    assert.equal(file.blob.type,'image/png');
+    sent.push(file.name);
+    return 17;
+  };
+  await f.bot.handleUpdate(f.update(2,'generate'));
+  await f.bot.drain();
+  assert.deepEqual(sent,['large.png']);
 });

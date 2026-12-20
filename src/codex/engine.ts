@@ -16,7 +16,7 @@ import {
 import { compute } from '../compute/compute.ts';
 import {ActiveWorkspaces} from '../files/active.ts';
 import {connectEnvironment} from './bridge.ts';
-import { Rpc } from './rpc.ts';
+import { Rpc, rejectedPhoto } from './rpc.ts';
 import { IsolatedWorkspace } from '../files/workspace.ts';
 import { nativePng } from './images.ts';
 import { materialName } from '../files/payloads.ts';
@@ -585,7 +585,8 @@ export class CodexEngine implements ModelEngine {
             if(f.params.turn.status!=='failed'||(!fileIds.length&&![...nativeImages.values()].some(image=>!!image))){
               const errorCode=f.params.turn.error?.codexErrorInfo;
               const modelError = errorCode==='modelNotFound' ? new ModelSelectionError(modelUnavailable)
-                : errorCode==='contextWindowExceeded' ? new ModelContextError() : undefined;
+                : errorCode==='contextWindowExceeded' ? new ModelContextError()
+                : input.some(item=>item.type==='image') ? rejectedPhoto(f.params.turn.error) : undefined;
               fail(fileError??nativeError??modelError??(nativeImages.size?error:new Error('Codex request failed')));return;
             }
             if(fileIds.length)fileError??=new ResponseFileError('Не удалось завершить всё задание. Готовые файлы сохранены.');else nativeError??=error;

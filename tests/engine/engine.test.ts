@@ -724,3 +724,24 @@ test('photo input keeps JPEG bytes and the scoped workspace path even for text-o
     assert.deepEqual(images,model==='text-only'?[]:[{type:'image',url:'data:image/jpeg;base64,'+bytes.toString('base64')}]);
   }
 });
+
+test('photo beyond the RPC frame stays accessible alongside a native editing reference',async t=>{
+  const runtimeDir=await mkdtemp(join(tmpdir(),'verfix-edit-'));
+  const engine=new CodexEngine({runtimeDir,codexCommand:resolve('tests/fixtures/codex.mjs')});
+  t.after(async()=>{ await engine.close(); await rm(runtimeDir,{recursive:true,force:true}); });
+  const jpeg=await readFile('tests/fixtures/attachments/question.jpg');
+  const files=[{id:'large',name:'long.jpg',size:30_000_000,mime:'image/jpeg'},
+    {id:'sample',name:'reference.jpg',size:jpeg.length,mime:'image/jpeg'}];
+  const base={userId:1,model:'gpt-6.1-sol',effort:'medium',signal:new AbortController().signal,onThread:()=>{},
+    files,attachments:files.map(file=>({name:file.name,text:'',images:[],photo:true,originalFileId:file.id})),
+    readFile:(key:string)=>{assert.equal(key,'sample');return jpeg;}};
+  const policy=JSON.parse((await engine.run({...base,text:'native-image:policy'})).text);
+  assert.match(policy.modelInstructions,/num_last_images_to_include/);
+  assert.ok(policy.turnParams.input.some((item:any)=>item.text?.includes('/work/materials/bGFyZ2U.jpg')));
+  assert.deepEqual(policy.turnParams.input.filter((item:any)=>item.type==='image'),
+    [{type:'image',url:'data:image/jpeg;base64,'+jpeg.toString('base64')}]);
+  await assert.rejects(engine.run({...base,text:'reject-photo'}),(error:Error)=>
+    /Codex.*фото/.test(error.message) && !error.message.includes('SECRET'));
+  const edited=await engine.run({...base,text:'native-image:edit-reference'});
+  assert.deepEqual(Buffer.from(edited.images[0]!.bytes),await readFile('tests/fixtures/attachments/tiny.png'));
+});

@@ -1,10 +1,18 @@
+import { PhotoInputError } from '../contracts.ts';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 
 type Frame = {id?:number|string;method?:string;params?:any;result?:any;error?:unknown};
+// Never expose provider diagnostics, which may contain URLs or private input.
+export function rejectedPhoto(error:unknown):PhotoInputError|undefined {
+  const message=(error as {message?:unknown} | null)?.message;
+  if(typeof message==='string' && /(?:invalid|unsupported|failed to (?:process|decode)|cannot (?:process|decode))[_ ](?:input[_ ])?image|image.{0,60}(?:too large|invalid|unsupported|not supported|cannot be decoded)/i.test(message))
+    return new PhotoInputError();
+}
+
 /** A bounded, newline-framed app-server connection. Error details never cross this boundary. */
 export class Rpc {
   private child:ChildProcessWithoutNullStreams;
-  private pending=new Map<number,{resolve:(x:any)=>void;reject:(e:Error)=>void;timer:NodeJS.Timeout}>();
+  private pending=new Map<number,{resolve:(x:any)=>void;reject:(e:Error)=>void;timer:NodeJS.Timeout;imageInput:boolean}>();
   private next=1;
   private stopped=false;
   onFrame:(frame:Frame)=>void=()=>{};
@@ -32,7 +40,10 @@ export class Rpc {
           if(typeof frame.id!=='number')continue;
           const wait=this.pending.get(frame.id);if(!wait)continue;
           this.pending.delete(frame.id);clearTimeout(wait.timer);
-          if(frame.error)wait.reject(new Error('Codex request failed'));else wait.resolve(frame.result);
+          if(frame.error) {
+            const photoError=wait.imageInput ? rejectedPhoto(frame.error) : undefined;
+            wait.reject(photoError??new Error('Codex request failed'));
+          }else wait.resolve(frame.result);
         }catch{this.stop();return;}
       }
     });
@@ -54,7 +65,8 @@ export class Rpc {
     const id=this.next++;
     return new Promise((resolve,reject)=>{
       const timer=setTimeout(()=>{this.pending.delete(id);reject(new Error('Codex deadline exceeded'));this.stop();},timeout);
-      this.pending.set(id,{resolve,reject,timer});
+      const imageInput=method==='turn/start' && Array.isArray(params.input) && params.input.some((item:any)=>item.type==='image');
+      this.pending.set(id,{resolve,reject,timer,imageInput});
       try{this.send({id,method,params});}
       catch{clearTimeout(timer);this.pending.delete(id);reject(new Error('Codex request failed'));}
     });

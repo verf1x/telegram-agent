@@ -25,6 +25,7 @@ import {
   RESPONSE_FILE_LIMITS,
   AttachmentError,
   AttachmentFileError,
+  PhotoInputError,
   ModelContextError,
   ModelSelectionError,
   ResponseFileError,
@@ -408,6 +409,7 @@ export class BotController implements Bot {
     const {text, attachments, savedAttachments, excludedAttachments} = request;
     this.hideFiles(state, Object.values(state.attachmentRetry?.savedAttachments ?? {}));
     state.attachmentRetry = {text, attachments, savedAttachments: savedAttachments ?? {},
+      ...(request.workspacePhotosOnly ? {workspacePhotosOnly:true} : {}),
       ...(excludedAttachments ? {excludedAttachments} : {}), sources: state.latestTask?.sources ?? [{text}]};
     return true;
   }
@@ -681,7 +683,7 @@ export class BotController implements Bot {
               id = this.deps.store.saveAttachment(address, request.id, ref.fileId, {name,mime,bytes}).id;
             }
             materials.push({id,name});
-            attachments.push({name,text:"",images:[],originalFileId:id,...(ref.source === "photo" ? {photo:true} : {})});
+            attachments.push({name,text:"",images:[],originalFileId:id,...(ref.source === "photo" && !request.workspacePhotosOnly ? {photo:true} : {})});
           } catch (error) {
             const reason = error instanceof StoredFileUnavailableError ? "Сохранённая копия недоступна. Пришлите файл заново."
               : error instanceof AttachmentFileError ? error.message : undefined;
@@ -788,14 +790,15 @@ export class BotController implements Bot {
         ? this.deps.store.listFiles(address).filter(file => savedIds.has(file.id)).map(({id, name}) => ({id, name}))
         : [];
       const imageIds: string[] = [];
-      const readyImages = [];
+      const imageParts: NonNullable<DialogueState["delivery"]>["parts"] = [];
       let imageWarning = "";
       for (const image of response.images) {
         try {
           const {id, name} = this.deps.store.saveResponseImage(address, request.id, image);
           resultFiles.push({id, name});
           imageIds.push(id);
-          readyImages.push(image);
+          if (image.bytes.byteLength > RESPONSE_FILE_LIMITS.photoBytes) imageParts.push({kind:"file",id});
+          else imageParts.push(...formatAnswer({text:"",images:[image]}));
         }
         catch (error) {
           if (!(error instanceof ResponseFileError)) throw error;
@@ -803,7 +806,7 @@ export class BotController implements Bot {
         }
       }
       const outputFileIds = [...fileIds, ...imageIds];
-      const answer = {...response,text:response.text+imageWarning,images:readyImages};
+      const answerText = response.text + imageWarning;
       let retired: string | undefined;
       if (previousResult && (response.incomplete || imageWarning)) {
         if (current.threadId !== response.threadId) retired = response.threadId;
@@ -822,7 +825,7 @@ export class BotController implements Bot {
           ...(imageIds.length ? {imageIds} : {}),
           ...(resultFiles.length ? {materials: resultFiles} : {}),
         });
-        current.lastResponse = answer.text;
+        current.lastResponse = answerText;
         if (current.latestTask)
           current.latestTask.completed = { inputFileIds, outputFileIds };
       }
@@ -834,7 +837,8 @@ export class BotController implements Bot {
       delete current.request;
       if (!revoked) {
         current.delivery = { parts: [
-          ...formatAnswer(answer),
+          ...formatAnswer({text:answerText,images:[]}),
+          ...imageParts,
           ...deliveryWarnings.map(text => ({kind: "text" as const, text: "Вложение исключено. " + text})),
           ...fileIds.map(id => ({kind: "file" as const, id})),
         ], next: 0 };
@@ -860,6 +864,7 @@ export class BotController implements Bot {
       const message = isUserFacingRequestError(error) ? error.message : controller.signal.aborted
         ? "Время обработки запроса истекло. Пожалуйста, повторите запрос."
         : "Не удалось обработать запрос. Пожалуйста, повторите позже.";
+      if (error instanceof PhotoInputError) current.request.workspacePhotosOnly = true;
       this.failRequest(current, poisoned, message);
       if (poisoned) await this.cleanRetiredThreads(address);
     } finally {
@@ -925,11 +930,10 @@ export class BotController implements Bot {
   private retireThread(state: DialogueState, id: string): void {
     state.retiredThreadIds = [...new Set([...(state.retiredThreadIds ?? []), id])];
   }
-  private excludeAttachment(address: DialogueAddress, index: number, reason: string, savedId?: string): void {
+  private excludeAttachment(address: DialogueAddress, index: number, reason: string): void {
     const current = this.deps.store.get(address);
     if (!current.request) return;
     (current.request.excludedAttachments ??= {})[index] = reason;
-    if (savedId) this.hideFiles(current, [savedId]);
     this.deps.store.put(current);
   }
   private failRequest(state: DialogueState, threadId: string | undefined, message: string): void {
@@ -951,6 +955,7 @@ export class BotController implements Bot {
       const images = imageIds.flatMap(id => {
         const file = saved.find(item => item.id === id);
         if (!file) return [];
+        if (file.size > RESPONSE_FILE_LIMITS.photoBytes) { deferredImages.push(id); return []; }
         try { return [{...file, bytes: this.deps.store.readFile(state, id)}]; }
         catch (error) {
           if (!(error instanceof ResponseFileError)) throw error;

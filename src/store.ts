@@ -24,6 +24,7 @@ export interface AttachmentTask {
   attachments?: AttachmentRef[];
   savedAttachments?: Record<string, string>;
   excludedAttachments?: Record<number, string>;
+  workspacePhotosOnly?: true;
 }
 
 export interface DialogueState extends DialogueAddress {

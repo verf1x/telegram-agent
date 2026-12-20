@@ -162,12 +162,15 @@ export class TelegramApi implements TelegramTransport {
     }
     return id;
   }
+  #checkUploadSize(size:number):void {
+    if (!this.#filesDir && size > RESPONSE_FILE_LIMITS.fileBytes) throw new TelegramError(413,'file too large');
+  }
   async sendFile(chatId: ChatId, file: GeneratedFile, options: SendOptions = {}): Promise<number> {
-    if (!this.#filesDir && file.bytes.byteLength > RESPONSE_FILE_LIMITS.fileBytes) throw new TelegramError(413,'file too large');
+    this.#checkUploadSize(file.bytes.byteLength);
     return this.sendStoredFile(chatId,{name:file.name,blob:new Blob([Buffer.from(file.bytes)],{type:file.mime})},options);
   }
   async sendStoredFile(chatId:ChatId,file:{name:string;blob:Blob},options:SendOptions={}):Promise<number> {
-    if (!this.#filesDir && file.blob.size > RESPONSE_FILE_LIMITS.fileBytes) throw new TelegramError(413,'file too large');
+    this.#checkUploadSize(file.blob.size);
     const form = new FormData();
     form.set('chat_id',String(chatId));
     if (options.message_thread_id !== undefined) form.set('message_thread_id',String(options.message_thread_id));
@@ -194,17 +197,16 @@ export class TelegramApi implements TelegramTransport {
     if (part.kind !== 'image') throw new TelegramError(400,'invalid outgoing part');
     const bytes = Buffer.from(part.base64,'base64');
     if (part.mime !== 'image/png' || bytes.length < 24 || bytes.subarray(0,8).toString('hex') !== '89504e470d0a1a0a') throw new TelegramError(400,'invalid generated PNG');
-    if (!this.#filesDir && bytes.length > RESPONSE_FILE_LIMITS.fileBytes) throw new TelegramError(413,'generated PNG exceeds image upload size');
     const width = bytes.readUInt32BE(16), height = bytes.readUInt32BE(20);
     if (!width || !height) throw new TelegramError(400,'invalid generated PNG dimensions');
-    const photo = bytes.length <= 10 * 1024 * 1024 && width + height <= 10000 && Math.max(width,height) / Math.min(width,height) <= 20;
-    const field = photo ? 'photo' : 'document';
+    const photo = bytes.length <= RESPONSE_FILE_LIMITS.photoBytes && width + height <= 10000 && Math.max(width,height) / Math.min(width,height) <= 20;
+    if (!photo) return this.sendStoredFile(chatId,{name:part.name,blob:new Blob([bytes],{type:part.mime})},options);
     const form = new FormData();
     form.set('chat_id',String(chatId));
     if (options.message_thread_id !== undefined) form.set('message_thread_id',String(options.message_thread_id));
-    form.set(field,new Blob([bytes],{type:'image/png'}),part.name.replace(/[^a-zA-Z0-9_.-]/g,'_').slice(0,120) || 'image.png');
+    form.set('photo',new Blob([bytes],{type:'image/png'}),part.name.replace(/[^a-zA-Z0-9_.-]/g,'_').slice(0,120) || 'image.png');
     if (options.reply_markup) form.set('reply_markup',JSON.stringify(options.reply_markup));
-    const sent = await this.#call<{message_id:number}>(photo ? 'sendPhoto' : 'sendDocument',form,options.signal,60_000);
+    const sent = await this.#call<{message_id:number}>('sendPhoto',form,options.signal,60_000);
     return sent.message_id;
   }
   async typing(chatId: ChatId, signal?: AbortSignal, topicId?: number): Promise<void> { await this.#call('sendChatAction',{chat_id:chatId,message_thread_id:topicId,action:'typing'},signal); }

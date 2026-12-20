@@ -65,6 +65,10 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
    return;
   }
   send({id:x.id,result:{turn:{id:'turn-1'}}});
+  if(text==='reject-photo'){
+   send({method:'turn/completed',params:{threadId:x.params.threadId,turn:{id:'turn-1',status:'failed',error:{codexErrorInfo:'badRequest',message:'Invalid image: SECRET'}}}});
+   return;
+  }
   if(threadParams.ephemeral){
    const data=JSON.parse(text);
    const summary=JSON.stringify({data,dynamicTools:threadParams.dynamicTools,permissions:threadParams.permissions});
@@ -113,6 +117,10 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
    const image=(id='image-1',file='tiny.png')=>({type:'imageGeneration',id,status:'completed',result:readFileSync(new URL('./attachments/'+file,import.meta.url)).toString('base64'),failure:null,savedPath:'/etc/passwd'});
    const event=(method,item,scope={})=>send({method,params:{threadId:x.params.threadId,turnId:'turn-1',item,...scope}});
    let items=[image(),{id:'a',type:'agentMessage',phase:'final_answer',text:'Created artwork'}];
+   if(scenario==='edit-reference'){
+    const expected='data:image/jpeg;base64,'+readFileSync(new URL('./attachments/question.jpg',import.meta.url)).toString('base64');
+    if(!x.params.input.some(item=>item.type==='image' && item.url===expected))items=[items[1]];
+   }
    if(scenario==='ordered'){
     const first=image('first'),second=image('second','transparent.png');
     event('item/started',{...first,status:'in_progress',result:''});event('item/started',{...second,status:'in_progress',result:''});
