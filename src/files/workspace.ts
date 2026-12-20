@@ -89,8 +89,17 @@ export class IsolatedWorkspace {
     const gid = process.getgid?.();
     if (directories && (!uid || !gid || /[,"\n]/.test(directories.work + directories.originals)))
       throw new ResponseFileError(unavailable);
+    let user = uid+':'+gid;
+    if (directories) {
+      // Rootless Docker maps namespace 0 to the unprivileged daemon owner.
+      const info = await this.docker(['info','--format','{{json .SecurityOptions}}'],signal);
+      if (info.code) throw new ResponseFileError(unavailable);
+      const options: unknown = JSON.parse(info.bytes.toString());
+      if (!Array.isArray(options)) throw new ResponseFileError(unavailable);
+      if (options.includes('name=rootless')) user='0:0';
+    }
     const storage = directories ? [
-      '--user', uid+':'+gid,
+      '--user', user,
       '--mount', `type=bind,src=${directories.work},dst=/work`,
       '--mount', `type=bind,src=${directories.originals},dst=/work/materials,readonly`,
     ] : ['--user','65534:65534','--tmpfs','/work:rw,nosuid,nodev,size=640m,mode=1777'];

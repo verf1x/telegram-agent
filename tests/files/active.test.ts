@@ -22,6 +22,8 @@ test('only clean containers return to the same dialogue, files outlive expiry',{
   const acquire=fixture(root,pool);
   try {
     const [a,b]=await Promise.all([acquire('a'),acquire('b')]);
+    const access=await a.run('test -w /work && test ! -w /work/materials && grep -Eq "^CapEff:[[:space:]]+0+$" /proc/self/status',signal);
+    assert.equal(access.code,0);
     const first=await a.run('echo ok > data; hostname',signal);
     assert.equal(first.code,0);
     assert.notEqual((await b.run('hostname',signal)).output,first.output);
