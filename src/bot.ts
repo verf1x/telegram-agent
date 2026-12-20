@@ -36,14 +36,16 @@ import { TelegramError, UnconfirmedDocument } from "./telegram/transport.ts";
 import { dialogueOperations, SqliteStore, StoredDialogueError, StoredFileUnavailableError } from "./store.ts";
 import type { AttachmentTask, DialogueState, QueuedTask, TaskSource } from "./store.ts";
 import { DEFAULT_TOPIC_TITLE, GENERIC_TOPIC_TITLE, safeTopicTitle, topicTitleInput } from "./topic-title.ts";
+import { canStart, diskFull, GiB, type Resources } from "./resources.ts";
 interface Dependencies {
+  resources?: (config: BotConfig) => Resources;
   config: ConfigSource;
   store: SqliteStore;
   engine: ModelEngine;
   telegram: TelegramTransport;
 }
+const NO_SPACE = "На диске нет места. Прежние материалы сохранены.";
 const REPEAT_CALLBACK = "repeat:";
-const CAPACITY = "Все места обработки заняты. Повторите запрос позже.";
 const RECOVERY_PROMPT = "Обработка прервалась. Неизвестно, завершил ли Codex задание. Повторить его или перейти к следующему?";
 const OPEN_TOPIC = "Откройте или создайте тему в личном чате и отправьте запрос в ней. Каждая тема хранит отдельный диалог.";
 const BUSY =
@@ -126,6 +128,15 @@ export class BotController implements Bot {
     if (this.closed || update.update_id < this.deps.store.offset) return;
     try { await this.processUpdate(update); }
     catch (error) {
+      if (diskFull(error)) {
+        const message = update.callback_query?.message ?? update.message ?? update.edited_message;
+        this.warnOwner();
+        if (message?.chat.type === "private" && this.failedUpdate !== update.update_id) {
+          this.failedUpdate = update.update_id;
+          this.control(() => this.safeText({userId:message.chat.id,topicId:message.message_thread_id}, NO_SPACE + " Бот повторит запись."));
+        }
+        throw error; // Keep Telegram offset unchanged.
+      }
       if (!(error instanceof StoredDialogueError)) throw error;
       this.deps.store.accept(update.update_id);
     }
@@ -385,16 +396,17 @@ export class BotController implements Bot {
       ...(state.pending?.refs.length ? {attachments: state.pending.refs, savedAttachments: state.pending.savedFiles ?? {}} : {}),
     };
     delete state.pending;
-    if (this.busy(state) || this.atCapacity(config)) {
+    if (this.atCapacity(config) || this.busy(state)) {
       delete state.clearQueueToken;
       (state.queue ??= []).push({...task, noticePending: true});
       if (updateId === undefined) this.deps.store.put(state);
       else this.deps.store.accept(updateId, state);
+      if (this.full) this.control(() => this.safeText(state, NO_SPACE + " Задание ждёт в очереди."));
       this.control(() => this.queueNotice(state, task.id));
       return;
     }
     this.activate(state, task);
-    this.startRequest(state, config, updateId);
+    this.startRequest(state, config, updateId, true);
   }
   private async queueNotice(address: DialogueAddress, id: string): Promise<void> {
     const snapshot = this.deps.config.snapshot();
@@ -471,7 +483,7 @@ export class BotController implements Bot {
     return answer ?? "Кнопка устарела.";
   }
   private retryAttachments(state: DialogueState, config: BotConfig, updateId: number): void {
-    const blocked = this.busy(state) || state.pending?.readyAt ? BUSY : this.atCapacity(config) ? CAPACITY : undefined;
+    const blocked = this.busy(state) || state.pending?.readyAt ? BUSY : undefined;
     const retry = state.attachmentRetry;
     if (blocked || !retry) {
       this.deps.store.accept(updateId);
@@ -495,8 +507,47 @@ export class BotController implements Bot {
       ...(excludedAttachments ? {excludedAttachments} : {}), sources: state.latestTask?.sources ?? [{text}]};
     return true;
   }
+  private failedUpdate?: number;
+  private full = false;
+  private warned = false;
+  private warnAgainAfter = 0;
+  private warnOwner(): void {
+    const snapshot = this.deps.config.snapshot();
+    if (this.warned || !snapshot.valid) return;
+    this.warned = true;
+    this.warnAgainAfter = Date.now() + 60_000;
+    this.control(() => this.safeText({userId:snapshot.config.ownerId},
+      "На диске мало места. Проверьте разделы с базой, файлами и рабочим каталогом бота."));
+  }
+  private async saveResult<T>(save: () => T | Promise<T>): Promise<T> {
+    try { return await save(); }
+    catch (error) {
+      if (!diskFull(error)) throw error;
+      this.warnOwner();
+      throw new ResponseFileError(NO_SPACE);
+    }
+  }
+  private releasing = false;
+  private nextRelease = 0;
   private atCapacity(config: BotConfig): boolean {
-    return this.busyCount() >= config.maxConcurrentRequests;
+    if (!this.deps.resources) return false;
+    if (this.releasing) return true;
+    let host: Resources;
+    try { host = this.deps.resources(config); }
+    catch { return true; }
+    this.full = host.disk === 0;
+    if (host.disk < GiB) this.warnOwner();
+    else if (host.disk >= 2 * GiB && Date.now() >= this.warnAgainAfter) this.warned = false;
+    if (canStart(host, this.busyCount())) return false;
+    if (this.deps.engine.releaseIdle && Date.now() >= this.nextRelease) {
+      this.releasing = true;
+      this.nextRelease = Date.now() + 1000;
+      this.control(async () => {
+        try { await this.deps.engine.releaseIdle!(); }
+        finally { this.releasing = false; this.resume(); }
+      });
+    }
+    return true;
   }
   private busyCount(): number {
     return this.slots.size;
@@ -533,7 +584,7 @@ export class BotController implements Bot {
       this.deps.store.accept(updateId);
       return "Кнопка устарела. Используйте кнопку под последним ответом.";
     }
-    const blocked = this.busy(state) || state.pending?.readyAt ? BUSY : this.atCapacity(config) ? CAPACITY : undefined;
+    const blocked = this.busy(state) || state.pending?.readyAt ? BUSY : undefined;
     if (blocked) {
       this.deps.store.accept(updateId);
       return blocked;
@@ -542,11 +593,12 @@ export class BotController implements Bot {
     state.request = { id: randomUUID(), text, started: Date.now(), repeat: true };
     this.startRequest(state, config, updateId);
   }
-  private startRequest(state: DialogueState, config: BotConfig, updateId?: number): void {
+  private startRequest(state: DialogueState, config: BotConfig, updateId?: number, admitted = false): void {
     state.request!.phase = "preparing";
     if (state.userId === config.ownerId) this.invalidatePicker(state);
     if (updateId === undefined) this.deps.store.put(state);
     else this.deps.store.accept(updateId, state);
+    if (!admitted && this.atCapacity(config)) return;
     this.slots.add(dialogueKey(state));
     this.launch(state, () => this.process(state, config));
   }
@@ -595,12 +647,39 @@ export class BotController implements Bot {
     const task = work().catch(() => {}).finally(() => this.controlJobs.delete(task));
     this.controlJobs.add(task);
   }
+  // A full SQLite volume may reject even the failure record. Re-read before
+  // writing so later updates, including queued tasks, cannot be overwritten.
+  private interrupted = new Map<string, {address:DialogueAddress; due:number}>();
+  private recoverWrites(now: number): void {
+    for (const [key, pending] of this.interrupted) {
+      if (pending.due > now) { this.wakeAt(pending.due); continue; }
+      try {
+        const state = this.readSaved(pending.address);
+        if (state?.request?.phase === "running")
+          this.failRequest(state, state.request.threadId, "unknown");
+        this.interrupted.delete(key);
+      } catch (error) {
+        if (!diskFull(error)) throw error;
+        pending.due = now + 1000;
+        this.wakeAt(pending.due);
+      }
+    }
+  }
   private launch(address: DialogueAddress, work: () => Promise<void>, failed: (error: unknown) => void = () => {}): void {
     if (this.closed || this.jobs.has(dialogueKey(address))) return;
     // Defer work so the busy marker is installed before any adapter callback can re-enter.
     const task = Promise.resolve()
       .then(work)
-      .catch(failed)
+      .catch(error => {
+        if (diskFull(error)) {
+          const key = dialogueKey(address);
+          this.warnOwner();
+          if (!this.interrupted.has(key)) this.control(() => this.safeText(address, NO_SPACE));
+          this.interrupted.set(key, {address:{userId:address.userId,topicId:address.topicId},due:Date.now()+1000});
+          this.dialogueRetries.set(key, Date.now()+1000);
+        }
+        failed(error);
+      })
       .finally(() => {
         this.slots.delete(dialogueKey(address));
         this.jobs.delete(dialogueKey(address));
@@ -680,10 +759,6 @@ export class BotController implements Bot {
     if (!request) return;
     const controller = new AbortController();
     this.controllers.set(key, controller);
-    const timer = setTimeout(
-      () => controller.abort(new Error("Request timed out")),
-      config.requestTimeoutMs,
-    );
     let preview: RequestPreview | undefined;
     let fallbackMessageId: number | undefined;
     const sendTyping = () => {
@@ -751,7 +826,12 @@ export class BotController implements Bot {
               },controller.signal,ref.fileId)).id;
             } else {
               if (!this.deps.telegram.downloadFile) throw new AttachmentError("Загрузка вложений недоступна.");
-              const bytes = await this.abortable(this.deps.telegram.downloadFile(ref.fileId, ATTACHMENT_LIMITS.fileBytes, controller.signal), controller.signal);
+              const download = AbortSignal.any([controller.signal, AbortSignal.timeout(60_000)]);
+              const bytes = await this.abortable(this.deps.telegram.downloadFile(ref.fileId, ATTACHMENT_LIMITS.fileBytes, download), download)
+                .catch(error => {
+                  if (download.aborted && !controller.signal.aborted) throw new AttachmentError("Не удалось загрузить вложение вовремя.");
+                  throw error;
+                });
               this.ensureActive(address, request.id, controller.signal);
               if (bytes.byteLength > ATTACHMENT_LIMITS.fileBytes)
                 throw new AttachmentFileError("Лимит на файл составляет 20 МБ. Пришлите файл меньшего размера.");
@@ -816,11 +896,11 @@ export class BotController implements Bot {
         },
         ...(config.localTelegram ? {onStreamFile: (file:StreamFile) => {
           this.ensureActive(address,request.id,controller.signal);
-          return this.deps.store.saveStream(address,request.id,file,controller.signal);
+          return this.saveResult(() => this.deps.store.saveStream(address,request.id,file,controller.signal));
         }} : {}),
         onFile: async (file) => {
           this.ensureActive(address,request.id,controller.signal);
-          return this.deps.store.saveResponseFile(address,request.id,file);
+          return this.saveResult(() => this.deps.store.saveResponseFile(address,request.id,file));
         },
         signal: controller.signal,
         onThread: (id) => {
@@ -908,15 +988,14 @@ export class BotController implements Bot {
         return;
       }
       const abandoned = current.request.threadId !== current.threadId ? current.request.threadId : undefined;
-      const message = isUserFacingRequestError(error) ? error.message : controller.signal.aborted
-        ? "Время обработки запроса истекло. Пожалуйста, повторите запрос."
+      if (diskFull(error)) this.warnOwner();
+      const message = diskFull(error) ? NO_SPACE : isUserFacingRequestError(error) ? error.message
         : "Не удалось обработать запрос. Пожалуйста, повторите позже.";
       if (error instanceof PhotoInputError) current.request.workspacePhotosOnly = true;
-      this.failRequest(current, abandoned, {message});
+      this.failRequest(current, abandoned, diskFull(error) && current.request.phase === "running" ? "unknown" : {message});
       if (abandoned) await this.cleanRetiredThreads(address);
     } finally {
       this.preparing.delete(dialogueKey(address));
-      clearTimeout(timer);
       clearInterval(typing);
       this.controllers.delete(key);
       await preview?.close();
@@ -1219,7 +1298,7 @@ export class BotController implements Bot {
           } catch {
             health = { available: false };
           }
-          text += `\nАктивных запросов: ${this.busyCount()}/${config.maxConcurrentRequests}. Codex: ${health.available ? "доступен" : "недоступен"}.`;
+          text += `\nАктивных запросов: ${this.busyCount()}. Codex: ${health.available ? "доступен" : "недоступен"}.`;
         }
         if (state.queue?.length) text += `\nВ очереди: ${state.queue.length}.`;
         const incomplete = this.deps.store.incompleteDeletions(state.userId);
@@ -1610,6 +1689,7 @@ export class BotController implements Bot {
         if (!snapshot.valid) return;
         this.reconcilePending(snapshot.config);
         const now = Date.now();
+        this.recoverWrites(now);
         const dialogue = this.resumeSaved("dialogue", now);
         const preview = this.deps.telegram.deleteMessage ? this.resumeSaved("preview", now) : Infinity;
         const broadcast = this.broadcasts.resume(now) ?? Infinity;
@@ -1628,6 +1708,7 @@ export class BotController implements Bot {
     const preview = kind === "preview";
     const retries = preview ? this.previewRetries : this.dialogueRetries;
     let next = Infinity;
+    let blocked = false;
     for (const address of this.deps.store.scheduledDialogues(kind)) {
       if (address.dueAt >= next && address.dueAt > now) break;
       const key = dialogueKey(address);
@@ -1636,7 +1717,11 @@ export class BotController implements Bot {
       if (due > now) { next = Math.min(next, due); continue; }
       if (address.waiting) {
         const snapshot = this.deps.config.snapshot();
-        if (!snapshot.valid || this.atCapacity(snapshot.config)) continue;
+        if (!snapshot.valid) continue;
+        if (blocked ||= this.atCapacity(snapshot.config)) {
+          next = Math.min(next, now + 1000);
+          continue;
+        }
         this.slots.add(key);
       }
       const failed = (error: unknown) => {

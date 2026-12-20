@@ -111,9 +111,14 @@ test('low memory on return evicts other idle containers but preserves active wor
   const running=(name:string)=>execFileSync('docker',['ps','-q','--filter','name=^/'+name+'$']).length>0;
   try {
     const [a,b,c]=await Promise.all([acquire('a'),acquire('b'),acquire('c')]);
+    writeFileSync(join(root,'a','saved'),'keep');
     await pool.release('a',true);
     assert.ok(running(a.container));
     t.mock.method(process,'availableMemory',()=>1024);
+    await pool.pressure();
+    assert.ok(!running(a.container) && running(b.container) && running(c.container));
+    assert.equal(readFileSync(join(root,'a','saved'),'utf8'),'keep');
+    assert.equal((await c.run('true',signal)).code,0);
     await pool.release('b',true);
     assert.ok(!running(a.container) && !running(b.container) && running(c.container));
   } finally {await pool.close();rmSync(root,{recursive:true,force:true});}

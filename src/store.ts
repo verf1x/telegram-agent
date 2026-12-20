@@ -686,8 +686,6 @@ export class SqliteStore {
         attachmentId === undefined ? {id:requestId,kind:"file"} : {id:requestId,kind:"attachment",fileId:attachmentId});
     } catch (error) {
       if (created.length) this.reclaimFailedWrites(address,storage,created);
-      if (error instanceof Error && "code" in error && error.code === "ENOSPC")
-        throw new ResponseFileError("На диске нет места для нового файла. Прежние материалы сохранены.");
       throw error;
     }
   }

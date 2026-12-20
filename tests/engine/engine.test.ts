@@ -132,7 +132,8 @@ test('full multimodal rebuild and large echoed user input fit bounded app-server
  }finally{await engine.close();await rm(runtimeDir,{recursive:true,force:true});}
 });
 
-test('oversized current input fails safely without persisting or silently truncating the task',async()=>{
+test('oversized current input fails safely without persisting or silently truncating the task under memory pressure',async t=>{
+ t.mock.method(process,'availableMemory',()=>256*1024**2);
  const runtimeDir=await mkdtemp(join(tmpdir(),'verfix-engine-test-'));
  const engine=new CodexEngine({runtimeDir,codexCommand:resolve('tests/fixtures/codex.mjs')});
  let persisted=false;
@@ -409,8 +410,8 @@ test('mixed malformed or non-inline results keep verified images ordered and ded
 });
 
 
-test('native image results reject malformed base64, broken PNG chunks and excessive dimensions',async(t)=>{
- for(const scenario of ['url','dataurl','whitespace','invalid','truncated','trailer','signature','crc','dimensions','pixels','zero','object','noncanonical'])await t.test(scenario,async()=>{
+test('native image results reject malformed base64, broken PNG chunks and invalid dimensions',async(t)=>{
+ for(const scenario of ['url','dataurl','whitespace','invalid','truncated','trailer','signature','crc','dimensions','zero','object','noncanonical'])await t.test(scenario,async()=>{
   const runtimeDir=await mkdtemp(join(tmpdir(),'verfix-engine-test-'));
   const engine=new CodexEngine({runtimeDir,codexCommand:resolve('tests/fixtures/codex.mjs')});
   try {
@@ -479,7 +480,8 @@ test('cancellation after native image completion still rejects delivery',async()
  }finally{if(timer)clearTimeout(timer);await engine.close();await rm(runtimeDir,{recursive:true,force:true});}
 });
 
-test('an app-server frame above the bounded native media budget fails safely',async()=>{
+test('an app-server frame above the available memory budget fails safely',async t=>{
+ t.mock.method(process,'availableMemory',()=>512*1024**2);
  const runtimeDir=await mkdtemp(join(tmpdir(),'verfix-engine-test-'));
  const engine=new CodexEngine({runtimeDir,codexCommand:resolve('tests/fixtures/codex.mjs')});
  try {
@@ -630,6 +632,7 @@ test('photo input keeps JPEG bytes and the scoped workspace path even for text-o
 });
 
 test('photo beyond the RPC frame stays accessible alongside a native editing reference',async t=>{
+  t.mock.method(process,'availableMemory',()=>256*1024**2);
   const runtimeDir=await mkdtemp(join(tmpdir(),'verfix-edit-'));
   const engine=new CodexEngine({runtimeDir,codexCommand:resolve('tests/fixtures/codex.mjs')});
   t.after(async()=>{ await engine.close(); await rm(runtimeDir,{recursive:true,force:true}); });
@@ -659,4 +662,13 @@ test('web search on a resumed turn keeps Markdown, formulas, tables and code int
   const answer=await engine.run({...base,threadId:first.threadId,text:'search',onProgress:event=>events.push(event)});
   assert.deepEqual(events,[{kind:'stage',stage:'searching'},{kind:'stage',stage:'responding'}]);
   assert.equal(answer.text,'[Data](https://example.org)\n\n| x |\n|---|\n| $x^2$ |\n\n```js\nx*x\n```');
+});
+
+test("a turn above the former 24 MiB cap reaches Codex intact",async t=>{
+  const runtimeDir=await mkdtemp(join(tmpdir(),"verfix-large-"));
+  const engine=new CodexEngine({runtimeDir,codexCommand:resolve("tests/fixtures/codex.mjs")});
+  t.after(async()=>{await engine.close();await rm(runtimeDir,{recursive:true,force:true});});
+  const result=await engine.run({userId:1,text:"accept-large-input",history:[{role:"user",text:"x".repeat(25*1024**2)+"HISTORY-END"}],
+    model:"gpt-6.1-sol",effort:"medium",signal:new AbortController().signal,onThread:()=>{}});
+  assert.match(result.text,/history tail: true/);
 });

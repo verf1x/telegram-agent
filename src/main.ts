@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import { chmod, lstat, mkdir, open, realpath } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { hostResources } from './resources.ts';
 import { createBot } from './bot.ts';
 import { FileConfigSource } from './config.ts';
 import { openLocalStore } from './store.ts';
@@ -82,7 +83,7 @@ async function main(): Promise<void> {
     await chmod(database,0o600);
     const telegram = new TelegramApi(initial.botToken,initial.localTelegram);
     await telegram.requireTopics(stop.signal);
-    bot = createBot({config,store,engine,telegram});
+    bot = createBot({config,store,engine,telegram,resources:hostResources});
     if (stop.signal.aborted) return;
     await bot.recover();
     if (stop.signal.aborted) return;
