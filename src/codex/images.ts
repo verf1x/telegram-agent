@@ -5,13 +5,11 @@ const crcTable=Uint32Array.from({length:256},(_,n)=>{let c=n;for(let bit=0;bit<8
 function crc32(bytes:Uint8Array){let crc=0xffffffff;for(const byte of bytes)crc=crcTable[(crc^byte)&255]!^(crc>>>8);return (crc^0xffffffff)>>>0;}
 
 /** Metadata and chunk integrity only. No image decoder or model-supplied path runs on the host. */
-export function nativePng(result:unknown,remainingBytes:number):Buffer {
-  if(typeof result!=='string'||!result||result.length%4!==0||result.length>Math.ceil(GENERATED_IMAGE_LIMITS.imageBytes/3)*4)throw invalid();
-  const decodedBytes=result.length/4*3-(result.endsWith('==')?2:result.endsWith('=')?1:0);
-  if(decodedBytes>remainingBytes)throw new ImageGenerationError('Изображения Codex слишком большие для одного ответа. Попросите меньше изображений.');
+export function nativePng(result:unknown):Buffer {
+  if(typeof result!=='string'||!result||result.length%4!==0)throw invalid();
   if(!/^[A-Za-z0-9+/]*={0,2}$/.test(result))throw invalid();
   const bytes=Buffer.from(result,'base64');
-  if(bytes.length>GENERATED_IMAGE_LIMITS.imageBytes||bytes.toString('base64')!==result||bytes.subarray(0,8).toString('hex')!=='89504e470d0a1a0a')throw invalid();
+  if(bytes.toString('base64')!==result||bytes.subarray(0,8).toString('hex')!=='89504e470d0a1a0a')throw invalid();
   let offset=8,header=false,palette=false,data=false,dataEnded=false,dataBytes=0,color=-1;
   while(offset+12<=bytes.length){
     const length=bytes.readUInt32BE(offset),end=offset+12+length;

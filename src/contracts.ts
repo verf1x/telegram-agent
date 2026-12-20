@@ -30,11 +30,7 @@ export interface TelegramMessage {
 }
 
 export const ATTACHMENT_LIMITS = {
-  files: 10,
-  fileBytes: 20_000_000,
-  batchBytes: 50_000_000,
-  imageBytes: 6_000_000,
-  textBytes: 500_000,
+  fileBytes: 20_000_000, // Cloud Bot API getFile only.
   albumQuietMs: 1500,
 } as const;
 
@@ -47,13 +43,7 @@ export interface AttachmentRef {
   source: "photo" | "document";
 }
 
-export interface DownloadedAttachment {
-  name: string;
-  mime: string;
-  bytes: Uint8Array;
-}
-
-/** Normalized images, decoded only inside the isolated reader. */
+/** Inline images from legacy dialogue snapshots. */
 export interface InputImage {
   name: string;
   mime: "image/jpeg" | "image/png";
@@ -64,12 +54,9 @@ export interface PreparedAttachment {
   name: string;
   text: string;
   images: InputImage[];
-  /** The original is available in the document workspace when preparation did not produce inline content. */
+  /** New uploads reference immutable originals. Text and images support older histories. */
   originalFileId?: string;
-}
-
-export interface AttachmentReader {
-  prepare(files: DownloadedAttachment[], signal: AbortSignal): Promise<PreparedAttachment[]>;
+  photo?: boolean;
 }
 
 export class AttachmentError extends Error {
@@ -77,8 +64,6 @@ export class AttachmentError extends Error {
 }
 
 export class AttachmentFileError extends AttachmentError {}
-export class AttachmentBatchError extends AttachmentError {}
-export class AttachmentReaderUnavailableError extends AttachmentError {}
 
 export class ModelContextError extends AttachmentError {
   constructor() {
@@ -88,9 +73,6 @@ export class ModelContextError extends AttachmentError {
 }
 
 export const GENERATED_IMAGE_LIMITS = {
-  nativeImages: 4,
-  imageBytes: 12_000_000,
-  totalBytes: 24_000_000,
   dimension: 8192,
   pixels: 64_000_000,
 } as const;
@@ -144,7 +126,7 @@ export interface StreamFile { chunks: AsyncIterable<Uint8Array>; name: string; m
 export interface GeneratedFile { bytes: Uint8Array; name: string; mime: string; }
 export interface MaterialReference { id: string; name: string; }
 export interface DialogueFile extends MaterialReference { mime: string; size: number; prepared?: true; }
-export const RESPONSE_FILE_LIMITS = { files: 10, fileBytes: 50_000_000, dialogueBytes: 500_000_000 } as const;
+export const RESPONSE_FILE_LIMITS = { fileBytes: 50_000_000 } as const;
 export class ResponseFileError extends Error {
   constructor(message: string) { super(message); this.name = "ResponseFileError"; }
 }
@@ -285,7 +267,6 @@ export interface BotConfig {
   runtimeDir: string;
   maxConcurrentRequests: number;
   requestTimeoutMs: number;
-  dialogueFileBytes?: number;
   pollTimeoutSeconds: number;
   defaultModel: typeof DEFAULT_MODEL_SELECTION.model;
   defaultEffort: typeof DEFAULT_MODEL_SELECTION.effort;

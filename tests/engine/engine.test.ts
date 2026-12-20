@@ -102,7 +102,7 @@ test('a rebuilt thread includes earlier generated images before the current task
   }
 });
 
-test('invalid and oversized inputs fail before allocation and unsupported images return an explicit error',async()=>{
+test('invalid inputs fail before allocation and unsupported images return an explicit error',async()=>{
  const runtimeDir=await mkdtemp(join(tmpdir(),'verfix-engine-test-'));
  const engine=new CodexEngine({runtimeDir,codexCommand:resolve('tests/fixtures/codex.mjs')});
  let persisted=false;
@@ -111,7 +111,6 @@ test('invalid and oversized inputs fail before allocation and unsupported images
   for(const image of [{mime:'image/png',base64:'https://api.telegram.org/file/botSECRET/x'},{mime:'image/svg+xml',base64:png}]) {
    await assert.rejects(engine.run({...base,attachments:[{name:'invalid',text:'',images:[{name:'x',...image} as any]}]}),(error:Error)=>error.name==='AttachmentError'&&!error.message.includes('SECRET'));
   }
-  await assert.rejects(engine.run({...base,attachments:[{name:'big.txt',text:'x'.repeat(500001),images:[]}]}),(error:Error)=>error.name==='AttachmentError'&&/Разделите/.test(error.message));
   assert.equal(persisted,false);
   await assert.rejects(engine.run({...base,model:'text-only',attachments:[{name:'scan',text:'',images:[{name:'x.png',mime:'image/png',base64:png}]}]}),(error:Error)=>error.name==='ModelSelectionError'&&/изображени/.test(error.message));
   assert.equal(persisted,true); // The allocation is tracked for cleanup even if model validation fails.
@@ -527,7 +526,7 @@ test('native image results reject malformed base64, broken PNG chunks and excess
  });
 });
 
-test('native output supports four images and its full byte budget alongside echoed image inputs',async()=>{
+test('native output supports four images and large results alongside echoed image inputs',async()=>{
  const runtimeDir=await mkdtemp(join(tmpdir(),'verfix-engine-test-'));
  const engine=new CodexEngine({runtimeDir,codexCommand:resolve('tests/fixtures/codex.mjs')});
  const base={userId:1,model:'gpt-6.1-sol',effort:'medium',signal:new AbortController().signal,onThread:()=>{}};
@@ -540,23 +539,14 @@ test('native output supports four images and its full byte budget alongside echo
  }finally{await engine.close();await rm(runtimeDir,{recursive:true,force:true});}
 });
 
-test('native output rejects an excessive single image',async()=>{
-  const runtimeDir=await mkdtemp(join(tmpdir(),'verfix-engine-test-'));
-  const engine=new CodexEngine({runtimeDir,codexCommand:resolve('tests/fixtures/codex.mjs')});
-  try {
-   await assert.rejects(engine.run({userId:1,text:'native-image:image-limit',model:'gpt-6.1-sol',effort:'medium',signal:new AbortController().signal,onThread:()=>{}}),(error:Error)=>error.name==='ImageGenerationError');
-  }finally{await engine.close();await rm(runtimeDir,{recursive:true,force:true});}
-});
-
-test('native output crossing image count or total byte limits keeps bounded earlier images with a partial notice',async(t)=>{
- for(const [scenario,count] of [['too-many',4],['total-limit',2]] as const)await t.test(scenario,async()=>{
+test('native output accepts valid PNGs beyond former per-file, count and aggregate limits',async(t)=>{
+ for(const [scenario,count] of [['image-limit',1],['too-many',5],['total-limit',3]] as const)await t.test(scenario,async()=>{
   const runtimeDir=await mkdtemp(join(tmpdir(),'verfix-engine-test-'));
   const engine=new CodexEngine({runtimeDir,codexCommand:resolve('tests/fixtures/codex.mjs')});
   try {
    const result=await engine.run({userId:1,text:'native-image:'+scenario,model:'gpt-6.1-sol',effort:'medium',signal:new AbortController().signal,onThread:()=>{}});
    assert.equal(result.images.length,count);
-   assert.ok(result.images.reduce((sum,image)=>sum+image.bytes.length,0)<=24000000);
-   assert.match(result.text,/часть изображений/);
+   assert.doesNotMatch(result.text,/часть изображений/);
   }finally{await engine.close();await rm(runtimeDir,{recursive:true,force:true});}
  });
 });
@@ -707,11 +697,30 @@ test('local export_files routes a large Docker result through streaming persiste
     onFile:async()=>assert.fail('buffered export'),
     onStreamFile:async ({chunks,name,mime})=>{
       for await(const part of chunks) size+=part.byteLength;
-      return {id:'large',name,mime,size};
+      return {id:name,name,mime,size};
     },
   });
   assert.equal(size,51*1024*1024);
-  assert.deepEqual(result.fileIds,['large']);
+  assert.deepEqual(result.fileIds,Array.from({length:12},(_,i)=>i+'.csv'));
   const instructions=await readFile(join(runtimeDir,'codex','dialogs',result.threadId,'home','fake-instructions'),'utf8');
   assert.doesNotMatch(instructions,/50 MB each/);
+});
+
+test('photo input keeps JPEG bytes and the scoped workspace path even for text-only models',async t=>{
+  const runtimeDir=await mkdtemp(join(tmpdir(),'verfix-photo-'));
+  const engine=new CodexEngine({runtimeDir,codexCommand:resolve('tests/fixtures/codex.mjs')});
+  t.after(async()=>{ await engine.close(); await rm(runtimeDir,{recursive:true,force:true}); });
+  const bytes=await readFile('tests/fixtures/attachments/question.jpg');
+  const id='11111111-1111-4111-8111-111111111111';
+  const file={id,name:'photo.jpg',size:bytes.length,mime:'image/jpeg'};
+  for(const model of ['gpt-6.1-sol','text-only']){
+    const result=await engine.run({userId:1,text:'inspect-input',model,effort:'medium',
+      signal:new AbortController().signal,onThread:()=>{},files:[file],
+      attachments:[{name:file.name,text:'',images:[],photo:true,originalFileId:id}],
+      readFile:key=>{assert.equal(model,'gpt-6.1-sol');assert.equal(key,id);return bytes;}});
+    const input=JSON.parse(result.text);
+    assert.ok(input.some((item:any)=>item.text?.includes('/work/materials/'+id+'.jpg')));
+    const images=input.filter((item:any)=>item.type==='image');
+    assert.deepEqual(images,model==='text-only'?[]:[{type:'image',url:'data:image/jpeg;base64,'+bytes.toString('base64')}]);
+  }
 });

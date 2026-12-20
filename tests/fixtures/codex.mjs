@@ -18,7 +18,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
   send({method:'turn/completed',params:{threadId:toolTurn,turn:{id:'turn-1',status:'completed',items:[{id:'a',type:'agentMessage',phase:'final_answer',text:JSON.stringify(x.result??x.error)}]}}});return;
  }
  if(fileScenario&&x.id===999&&(x.result||x.error)){
-  if(fileStep++===0){send({id:999,method:'item/tool/call',params:{threadId:toolTurn,turnId:'turn-1',callId:'export-1',tool:'export_files',arguments:{files:[...(fileScenario==='missing-first'?[{path:'/work/missing.csv',name:'missing.csv',mime:'text/csv'}]:[]),{path:'/work/result.csv',name:'result.csv',mime:'text/csv'},...(fileScenario==='partial'?[{path:'/work/missing.csv',name:'missing.csv',mime:'text/csv'}]:[])]}}});return;}
+  if(fileStep++===0){send({id:999,method:'item/tool/call',params:{threadId:toolTurn,turnId:'turn-1',callId:'export-1',tool:'export_files',arguments:{files:fileScenario==='stream'?Array.from({length:12},(_,i)=>({path:'/work/'+i+'.csv',name:i+'.csv',mime:'text/csv'})):[...(fileScenario==='missing-first'?[{path:'/work/missing.csv',name:'missing.csv',mime:'text/csv'}]:[]),{path:'/work/result.csv',name:'result.csv',mime:'text/csv'},...(fileScenario==='partial'?[{path:'/work/missing.csv',name:'missing.csv',mime:'text/csv'}]:[])]}}});return;}
   send({method:'turn/completed',params:{threadId:toolTurn,turn:{id:'turn-1',status:fileScenario==='partial'?'failed':'completed',items:[{id:'a',type:'agentMessage',phase:'final_answer',text:'Created CSV'}]}}});return;
  }
  if(x.id===999&&(x.result||x.error)){send({method:'turn/completed',params:{threadId:toolTurn,turn:{id:'turn-1',status:'completed',items:[{id:'a',type:'agentMessage',phase:'final_answer',text:x.result?.contentItems[0].text??'Tool denied'}]}}});return;} if(x.id===undefined)return;
@@ -106,7 +106,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
   }
   if(text.startsWith('files:')){
    fileScenario=text.slice(6);toolTurn=x.params.threadId;
-   send({id:999,method:'item/tool/call',params:{threadId:toolTurn,turnId:'turn-1',callId:'workspace-1',tool:fileScenario==='legacy'?'isolated_compute':'isolated_workspace',arguments:fileScenario==='stream'?{command:"truncate -s 51M /work/result.csv"}:fileScenario==='legacy'?{code:JSON.stringify({command:"printf 'a,b\\n1,2' > /work/result.csv"})}:{command:"printf 'a,b\\n1,2' > /work/result.csv"}}});return;
+   send({id:999,method:'item/tool/call',params:{threadId:toolTurn,turnId:'turn-1',callId:'workspace-1',tool:fileScenario==='legacy'?'isolated_compute':'isolated_workspace',arguments:fileScenario==='stream'?{command:"touch /work/draft.csv /work/{0..11}.csv && truncate -s 51M /work/0.csv"}:fileScenario==='legacy'?{code:JSON.stringify({command:"printf 'a,b\\n1,2' > /work/result.csv"})}:{command:"printf 'a,b\\n1,2' > /work/result.csv"}}});return;
   }
   if(text.startsWith('native-image:')){
    const scenario=text.slice('native-image:'.length);

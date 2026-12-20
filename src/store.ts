@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { RESPONSE_FILE_LIMITS, ResponseFileError } from "./contracts.ts";
+import { ResponseFileError } from "./contracts.ts";
 import type { DialogueFile, GeneratedFile, StreamFile } from "./contracts.ts";
 import { DatabaseSync } from "node:sqlite";
 import type { StatementSync } from "node:sqlite";
@@ -94,9 +94,6 @@ export interface BroadcastState {
   reportRetries?: number;
 }
 
-export class DialogueFileQuotaError extends ResponseFileError {
-  constructor() { super("Хранилище файлов диалога заполнено. Старые файлы сохранены; начните новый диалог через /new."); }
-}
 
 /** Never retain JSON.parse's cause: Node may print the entire private input. */
 export class StoredDialogueError extends Error {
@@ -632,17 +629,17 @@ export class SqliteStore {
     }
     throw new StoredFileUnavailableError();
   }
-  saveFile(user: number | DialogueAddress, file: GeneratedFile, quota = RESPONSE_FILE_LIMITS.dialogueBytes as number): DialogueFile {
-    return this.persistFile(user,file,quota);
+  saveFile(user: number | DialogueAddress, file: GeneratedFile): DialogueFile {
+    return this.persistFile(user,file);
   }
-  saveAttachment(user: DialogueAddress, requestId: string, fileId: string, file: GeneratedFile, quota = RESPONSE_FILE_LIMITS.dialogueBytes as number): DialogueFile {
-    return this.persistFile(user, file, quota, {id: requestId, kind: "attachment", fileId});
+  saveAttachment(user: DialogueAddress, requestId: string, fileId: string, file: GeneratedFile): DialogueFile {
+    return this.persistFile(user, file, {id: requestId, kind: "attachment", fileId});
   }
-  saveResponseFile(user: number | DialogueAddress, requestId: string, file: GeneratedFile, quota = RESPONSE_FILE_LIMITS.dialogueBytes as number): DialogueFile {
-    return this.persistFile(user, file, quota, {id: requestId, kind: "file"});
+  saveResponseFile(user: number | DialogueAddress, requestId: string, file: GeneratedFile): DialogueFile {
+    return this.persistFile(user, file, {id: requestId, kind: "file"});
   }
-  saveResponseImage(user: DialogueAddress, requestId: string, image: GeneratedFile, quota = RESPONSE_FILE_LIMITS.dialogueBytes as number): DialogueFile {
-    return this.persistFile(user, image, quota, {id: requestId, kind: "image"});
+  saveResponseImage(user: DialogueAddress, requestId: string, image: GeneratedFile): DialogueFile {
+    return this.persistFile(user, image, {id: requestId, kind: "image"});
   }
   async saveStream(address:DialogueAddress, requestId:string, file:StreamFile, signal:AbortSignal, attachmentId?:string):Promise<DialogueFile> {
     const storage = this.payloads;
@@ -652,7 +649,7 @@ export class SqliteStore {
     try {
       const size = await storage.putStream(id,file.chunks,()=>created.push(id));
       signal.throwIfAborted();
-      return this.persistFile(address,{id,size,name:file.name,mime:file.mime},Number.MAX_SAFE_INTEGER,
+      return this.persistFile(address,{id,size,name:file.name,mime:file.mime},
         attachmentId === undefined ? {id:requestId,kind:"file"} : {id:requestId,kind:"attachment",fileId:attachmentId});
     } catch (error) {
       if (created.length) this.reclaimFailedWrites(address,storage,created);
@@ -661,12 +658,11 @@ export class SqliteStore {
       throw error;
     }
   }
-  private persistFile(user: number | DialogueAddress, file: GeneratedFile | DialogueFile, quota: number, owner?: {id: string} & ({kind: "file" | "image"} | {kind: "attachment"; fileId: string})): DialogueFile {
+  private persistFile(user: number | DialogueAddress, file: GeneratedFile | DialogueFile, owner?: {id: string} & ({kind: "file" | "image"} | {kind: "attachment"; fileId: string})): DialogueFile {
     const address = typeof user === "number" ? {userId:user} : user;
     const bytes = "bytes" in file ? file.bytes : undefined;
-    if (bytes !== undefined && (!(bytes instanceof Uint8Array) || bytes.byteLength > RESPONSE_FILE_LIMITS.fileBytes))
-      throw new ResponseFileError("Файл превышает 50 МБ. Попросите уменьшить его размер.");
-    if (!Number.isSafeInteger(quota) || quota <= 0) throw new Error("Invalid file quota");
+    if (bytes !== undefined && !(bytes instanceof Uint8Array))
+      throw new ResponseFileError("Не удалось сохранить файл.");
     const name = file.name.replace(/\\/g,"/").split("/").at(-1)!.replace(/[\x00-\x1f\x7f]/g,"_").slice(0,180) || "document";
     const mime = /^[a-zA-Z0-9.+-]+\/[a-zA-Z0-9.+-]+$/.test(file.mime) ? file.mime : "application/octet-stream";
     const result = "bytes" in file ? {id: randomUUID(),name,mime,size:file.bytes.byteLength} : {id:file.id,name,mime,size:file.size};
@@ -675,10 +671,6 @@ export class SqliteStore {
       const request = state?.request;
       if (owner && (request?.id !== owner.id || request.stopped || (request.revoked && owner.kind !== "image")))
         throw new ResponseFileError("Задание больше недоступно.");
-      if (owner?.kind === "file" && (request?.fileIds?.length ?? 0) >= RESPONSE_FILE_LIMITS.files)
-        throw new ResponseFileError("Не более 10 файлов ответа на задание. Готовые файлы сохранены.");
-      const used = (this.db.prepare("SELECT coalesce(sum(size),0) AS size FROM dialogue_files WHERE user_id=? AND topic_id=?").get(address.userId,address.topicId??0) as {size:number}).size;
-      if (used + result.size > quota) throw new DialogueFileQuotaError();
       this.insertFile(address,result,write,bytes);
       if (state && request && owner) {
         if (owner.kind === "attachment") {

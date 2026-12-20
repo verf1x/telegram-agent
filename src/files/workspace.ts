@@ -20,7 +20,7 @@ try:
  file=os.open(parts[-1],os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
  try:
   info=os.fstat(file)
-  if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1: raise RuntimeError('File denied or exceeds 50 MB')
+  if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1: raise RuntimeError('File denied')
   size=0
   while True:
    data=os.read(file,65536)
@@ -74,7 +74,7 @@ export class IsolatedWorkspace {
       child.stdin.on('error',()=>{});child.stdout.on('data',(chunk:Buffer)=>{size+=chunk.length;if(size>maxBytes){overflow=true;stop();}else chunks.push(chunk);});
       child.stderr.on('data',()=>{});
       child.on('error',()=>{clearTimeout(timer);signal?.removeEventListener('abort',stop);reject(new ResponseFileError(unavailable));});
-      child.on('close',code=>{clearTimeout(timer);signal?.removeEventListener('abort',stop);if(signal?.aborted)reject(new Error('Cancelled'));else if(timedOut)reject(new ResponseFileError('Время выполнения инструмента истекло. Готовые файлы сохранены.'));else if(overflow)reject(new ResponseFileError('Превышен размер вывода инструмента или файла (50 МБ).'));else accept({code:code??1,bytes:Buffer.concat(chunks)});});
+      child.on('close',code=>{clearTimeout(timer);signal?.removeEventListener('abort',stop);if(signal?.aborted)reject(new Error('Cancelled'));else if(timedOut)reject(new ResponseFileError('Время выполнения инструмента истекло. Готовые файлы сохранены.'));else if(overflow)reject(new ResponseFileError('Превышен размер вывода команды.'));else accept({code:code??1,bytes:Buffer.concat(chunks)});});
       child.stdin.end(input);
       if(signal?.aborted)stop();
     });

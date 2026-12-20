@@ -7,10 +7,8 @@ import { FileConfigSource } from "../src/config.ts";
 import { openLocalStore, SqliteStore } from "../src/store.ts";
 import { AttachmentError, ImageGenerationError, ModelContextError, ModelSelectionError } from "../src/contracts.ts";
 import { createBot } from "../src/bot.ts";
-import { SandboxedAttachmentReader } from "../src/attachments/reader.ts";
 import { TelegramError, UnconfirmedDocument } from "../src/telegram/transport.ts";
 import type {
-  AttachmentReader,
   ConfigSnapshot,
   ModelEngine,
   TelegramTransport,
@@ -34,7 +32,7 @@ test("file configuration applies access changes only when a process starts", asy
   assert.deepEqual(restarted.snapshot().config.allowedUserIds, [3]);
 });
 
-function fixture(t: any, attachments?: AttachmentReader, openStore = (path: string) => new SqliteStore(path)) {
+function fixture(t: any, openStore = (path: string) => new SqliteStore(path)) {
   const dir = mkdtempSync(join(tmpdir(), "verfix-bot-"));
   const env = join(dir, ".env");
   const configText = (allowed = "2", extra = "") =>
@@ -105,7 +103,7 @@ function fixture(t: any, attachments?: AttachmentReader, openStore = (path: stri
     health: async () => ({ available: true }),
     close: async () => {},
   };
-  let bot = createBot({ config, store, engine, telegram, attachments });
+  let bot = createBot({ config, store, engine, telegram });
   t.after(async () => {
     await bot.shutdown();
     store.close();
@@ -142,7 +140,7 @@ function fixture(t: any, attachments?: AttachmentReader, openStore = (path: stri
       await bot.shutdown();
       store.close();
       store = openStore(join(dir, "db.sqlite"));
-      bot = createBot({ config, store, engine, telegram, attachments });
+      bot = createBot({ config, store, engine, telegram });
       await bot.recover();
     },
   };
@@ -229,41 +227,8 @@ test("a long live draft keeps showing new text within Telegram's limit", {timeou
   assert.equal(f.sent.map(message => message.text).join(""), long);
 });
 
-test("Stop during PDF preparation preserves the source for an explicit retry", {timeout: 5000}, async (t) => {
-  const reading = Promise.withResolvers<number>();
-  let prepares = 0;
-  let preparationSignal: AbortSignal | undefined;
-  const f = fixture(t, {prepare: async (files, signal) => {
-    if (++prepares === 1) {
-      preparationSignal = signal;
-      await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), {once: true}));
-    }
-    return files.map(file => ({name: file.name, text: "saved source", images: []}));
-  }});
-  let downloads = 0;
-  f.telegram.downloadFile = async () => { downloads++; return Buffer.from("PDF source"); };
-  f.telegram.sendDraft = async (_chat, id, text) => { if (text === "Читаю PDF") reading.resolve(id); };
-  const task = f.update(2, "");
-  delete task.message!.text;
-  task.message!.caption = "stop while reading";
-  task.message!.document = {file_id: "source", file_name: "lecture.pdf", mime_type: "application/pdf"};
-  await f.bot.handleUpdate(task);
-  await f.bot.handleUpdate({update_id: f.update(2, "").update_id, stopped_message_generation: {
-    chat: {id: 2, type: "private"}, message_thread_id: 10, draft_id: await reading.promise,
-  }});
-  await f.bot.drain();
-  assert.equal(preparationSignal?.aborted, true);
-  assert.equal(f.requests.length, 0);
-  assert.equal(f.sent.length, 0);
-  await f.bot.handleUpdate(f.update(2, "/retry"));
-  await f.bot.drain();
-  assert.equal(downloads, 1);
-  assert.equal(f.requests[0].attachments[0].text, "saved source");
-  assert.equal(f.sent.at(-1)!.text, "answer stop while reading");
-});
-
 test("a stopped turn keeps earlier context and saved files while late results and stops are ignored", {timeout: 7000}, async (t) => {
-  const f = fixture(t, undefined, openLocalStore);
+  const f = fixture(t, openLocalStore);
   await f.bot.handleUpdate(f.update(2, "previous answer"));
   await f.bot.drain();
   f.sent.length = 0;
@@ -1022,7 +987,7 @@ function fileUpdate(update: TelegramUpdate, name = "notes.txt", caption?: string
 }
 
 test("files wait for a task and pending materials survive restart without a model call", async (t) => {
-  const f = fixture(t, { prepare: async (files) => files.map((file) => ({ name: file.name, text: new TextDecoder().decode(file.bytes), images: [] })) });
+  const f = fixture(t);
   const downloads: string[] = [];
   f.telegram.downloadFile = async (id) => { downloads.push(id); return new TextEncoder().encode("note"); };
   const first = fileUpdate(f.update(2, ""));
@@ -1036,35 +1001,12 @@ test("files wait for a task and pending materials survive restart without a mode
   await f.bot.handleUpdate(f.update(2, "Explain my notes"));
   await f.bot.drain();
   assert.deepEqual(downloads, ["notes.txt"]);
-  assert.deepEqual(f.requests[0].attachments, [{ name: "notes.txt", text: "note", images: [] }]);
+  assert.equal(Buffer.from(f.requests[0].readFile(f.requests[0].attachments[0].originalFileId)).toString(),"note");
   assert.equal(f.requests[0].text, "Explain my notes");
 });
 
-test("a small lecture PDF reaches the model with every page after a separate summary request and restart", {skip: !process.env.VERFIX_TEST_PYTHON}, async (t) => {
-  const f = fixture(t, new SandboxedAttachmentReader({pythonPath: process.env.VERFIX_TEST_PYTHON!}));
-  const bytes = readFileSync(new URL("./fixtures/attachments/twenty-one-pages.pdf", import.meta.url));
-  const upload = fileUpdate(f.update(2, ""), "lecture.pdf");
-  upload.message!.document!.mime_type = "application/pdf";
-  upload.message!.document!.file_size = bytes.length;
-  f.telegram.downloadFile = async () => bytes;
-  await f.bot.handleUpdate(upload);
-  await f.bot.drain();
-  assert.match(f.sent.at(-1)!.text, /Материалы сохранены/);
-  assert.equal(f.requests.length, 0);
-  await f.reopen();
-  await f.bot.handleUpdate(f.update(2, "Напиши конспект"));
-  await f.bot.drain();
-  assert.equal(f.requests.length, 1);
-  assert.equal(f.requests[0].text, "Напиши конспект");
-  assert.equal(f.requests[0].attachments[0].images.length, 21);
-  assert.match(f.requests[0].attachments[0].text, /Page 21\n/);
-  await f.reopen();
-  assert.equal(f.store.get(2,10).history[0]!.attachments![0]!.images.length, 21);
-  assert.equal(f.store.get(2,10).pending, undefined);
-});
-
 test("an album waits for its last member and all captions describe the entire ordered group", async (t) => {
-  const f = fixture(t, { prepare: async (files) => files.map((file) => ({ name: file.name, text: "material", images: [] })) });
+  const f = fixture(t);
   const downloads: string[] = [];
   f.telegram.downloadFile = async (id) => { downloads.push(id); return new Uint8Array(4); };
   await f.bot.handleUpdate(fileUpdate(f.update(2, ""), "first.txt", "Compare these", "album-a"));
@@ -1080,23 +1022,28 @@ test("an album waits for its last member and all captions describe the entire or
   assert.deepEqual(f.requests[0].attachments.map((a: any) => a.name), ["first.txt", "second.txt", "third.txt"]);
 });
 
-test("attachment limits reject a batch before downloads and leave accepted files available for the task", async (t) => {
-  const f = fixture(t, { prepare: async (files) => files.map((file) => ({ name: file.name, text: "ok", images: [] })) });
-  const downloads: string[] = [];
-  f.telegram.downloadFile = async (id) => { downloads.push(id); return new Uint8Array(4); };
-  for (let i = 0; i < 10; i++) await f.bot.handleUpdate(fileUpdate(f.update(2, ""), `${i}.txt`));
-  await f.bot.handleUpdate(fileUpdate(f.update(2, ""), "overflow.txt"));
+test("twelve originals wait for text and reach Codex together without preparation", async t => {
+  const f = fixture(t);
+  const names = ["long.txt", "scan.pdf", "archive.zip", "slides.pptx", ...Array.from({length:8},(_,i)=>i+".bin")];
+  const bytes = Buffer.alloc(500_001,65);
+  f.telegram.downloadFile = async () => bytes;
+  for (const name of names) await f.bot.handleUpdate(fileUpdate(f.update(2,""), name));
   await f.bot.drain();
-  assert.ok(f.sent.some((m) => /10|раздел/i.test(m.text)));
-  await f.bot.handleUpdate(f.update(2, "Use all accepted files"));
+  assert.equal(f.requests.length,0);
+  await f.bot.handleUpdate(f.update(2,"compare"));
   await f.bot.drain();
-  assert.equal(downloads.length, 10);
-  assert.ok(!downloads.includes("overflow.txt"));
-  assert.equal(f.requests[0].attachments.length, 10);
+  const request = f.requests[0];
+  assert.deepEqual(request.attachments.map((a:any)=>a.name),names);
+  for (const a of request.attachments) {
+    assert.equal(a.text,"");
+    assert.deepEqual(a.images,[]);
+    assert.deepEqual(Buffer.from(request.readFile(a.originalFileId)),bytes);
+  }
+  assert.ok(!f.sent.some(m=>/лимит|подготовк/i.test(m.text)));
 });
 
 test("a caption starts a new task after an ungrouped file was rejected", async t => {
-  const f = fixture(t, {prepare: async files => files.map(file => ({name: file.name, text: "ok", images: []}))});
+  const f = fixture(t);
   f.telegram.downloadFile = async id => Buffer.from(id);
   await f.bot.handleUpdate(fileUpdate(f.update(2, ""), "first.txt"));
   const rejected = fileUpdate(f.update(2, ""), "rejected.txt");
@@ -1109,7 +1056,7 @@ test("a caption starts a new task after an ungrouped file was rejected", async t
 });
 
 test("an oversized download leaves the next text as a standalone task in the same topic", async (t) => {
-  const f = fixture(t, { prepare: async () => [] });
+  const f = fixture(t);
   const downloads: string[] = [];
   f.telegram.downloadFile = async (id) => {
     downloads.push(id);
@@ -1124,66 +1071,6 @@ test("an oversized download leaves the next text as a standalone task in the sam
   await f.bot.drain();
   assert.deepEqual(f.requests.map(request => [request.text, request.attachments]), [["Привет", undefined]]);
   assert.deepEqual(downloads, ["large.txt"]);
-});
-
-test("prepared text over the batch budget falls back to the original and keeps earlier prepared text", async (t) => {
-  const f = fixture(t, { prepare: async (files) => files.map((file) => ({ name: file.name, text: "x".repeat(250_001), images: [] })) });
-  f.telegram.downloadFile = async () => new Uint8Array(4);
-  await f.bot.handleUpdate(fileUpdate(f.update(2, ""), "first.txt"));
-  await f.bot.handleUpdate(fileUpdate(f.update(2, ""), "long.txt", "Summarize"));
-  await f.bot.drain();
-  assert.equal(f.requests.length, 1);
-  const request = f.requests[0];
-  const original = request.files.find((file: any) => file.name === "long.txt");
-  assert.equal(request.attachments[0].text.length, 250_001);
-  assert.deepEqual(request.attachments[1], {name: "long.txt", text: "", images: [], originalFileId: original.id});
-  assert.match(f.sent.at(-1)!.text, /long\.txt.*лимита.*новом задании/);
-});
-
-test("oversized prepared images fall back to the original while many small pages still reach the model", async (t) => {
-  let images = [{ name: "scan.png", mime: "image/png" as const, base64: Buffer.alloc(6_000_001).toString("base64") }];
-  const f = fixture(t, { prepare: async () => [{ name: "scan.pdf", text: "", images }] });
-  f.telegram.downloadFile = async () => new Uint8Array(4);
-  await f.bot.handleUpdate(fileUpdate(f.update(2, ""), "scan.pdf", "Read"));
-  await f.bot.drain();
-  assert.equal(f.requests.length, 1);
-  assert.deepEqual(f.requests[0].attachments[0], {
-    name: "scan.pdf", text: "", images: [], originalFileId: f.requests[0].files[0].id,
-  });
-  images = Array.from({ length: 101 }, (_, i) => ({ name: `page-${i}.png`, mime: "image/png" as const, base64: "AA==" }));
-  await f.bot.handleUpdate(fileUpdate(f.update(2, ""), "scan.pdf", "Read again"));
-  await f.bot.drain();
-  assert.equal(f.requests.length, 2);
-  assert.equal(f.requests[1].attachments[0].images.length, 101);
-});
-
-test("large earlier scans do not block new files, and remain readable after compaction and restart", async (t) => {
-  const f = fixture(t, { prepare: async (files) => files.map((file) => ({ name: file.name, text: "", images: [{ name: "scan.png", mime: "image/png", base64: Buffer.alloc(file.name === "0.pdf" || file.name === "1.pdf" ? 4_480_000 : 50_000).toString("base64") }] })) });
-  f.engine.summarize = async ({summary, text}) => summary ?? (text.includes("Compare by invoice date") ? "Compare by invoice date" : "Earlier scans read");
-  f.telegram.downloadFile = async (id) => Buffer.from(id);
-  for (let i = 0; i < 8; i++) {
-    if (i === 2) await f.reopen();
-    if (i === 0) {
-      await f.bot.handleUpdate(fileUpdate(f.update(2, ""), "0.pdf", "Compare by invoice date"));
-      await f.bot.drain();
-      continue;
-    }
-    await f.bot.handleUpdate(fileUpdate(f.update(2, ""), `${i}.pdf`, "Read"));
-    await f.bot.drain();
-  }
-  assert.equal(f.requests.length, 8);
-  assert.equal(f.store.get(2, 10).summary, "Compare by invoice date");
-  assert.ok(Buffer.byteLength(JSON.stringify(f.store.get(2, 10).history)) < 4_000_000);
-  const request = f.requests.at(-1);
-  const original = request.files.find((file: any) => file.name === "0.pdf");
-  assert.ok(original);
-  assert.equal(Buffer.from(request.readFile(original.id)).toString(), "0.pdf");
-  assert.equal(Buffer.from(f.requests[2].attachments[0].images[0].base64, "base64").length, 50_000);
-  assert.equal(f.requests[2].summary, "Compare by invoice date");
-  await f.bot.handleUpdate(f.update(2, "/new"));
-  await f.bot.drain();
-  assert.equal(f.store.get(2, 10).summary, undefined);
-  assert.deepEqual(f.store.listFiles({userId: 2, topicId: 10}), []);
 });
 
 test("text summaries survive a failed update, multiple compactions, restart and confirmed deletion", async (t) => {
@@ -1275,9 +1162,7 @@ test("a context-window error on a resumed turn retries the same task with a comp
 });
 
 test("compacting an existing topic keeps prepared scans and retries an already saved upload", async (t) => {
-  const f = fixture(t, {prepare: async files => files.map(file => ({
-    name: file.name, text: Buffer.from(file.bytes).toString(), images: [],
-  }))});
+  const f = fixture(t);
   const address = {userId: 2, topicId: 10};
   const pending = f.store.saveFile(address, {name: "pending.pdf", mime: "application/pdf", bytes: Buffer.from("already uploaded")});
   let downloads = 0;
@@ -1306,7 +1191,7 @@ test("compacting an existing topic keeps prepared scans and retries an already s
   const request = f.requests[0];
   assert.equal(request.threadId, undefined);
   assert.equal(downloads, 0);
-  assert.equal(request.attachments[0].text, "already uploaded");
+  assert.equal(request.attachments[0].originalFileId, pending.id);
   assert.deepEqual(retired, ["old-native"]);
   assert.match(request.summary, /legacy-scan\.pdf/);
   const saved = request.files.find((file: any) => file.name === attachment.name);
@@ -1318,7 +1203,7 @@ test("compacting an existing topic keeps prepared scans and retries an already s
 });
 
 test("revocation during download cancels the batch before the next file and pending refs remain isolated", async (t) => {
-  const f = fixture(t, { prepare: async (files) => files.map((file) => ({ name: file.name, text: "ok", images: [] })) });
+  const f = fixture(t);
   const downloads: string[] = [];
   let signal: AbortSignal | undefined;
   let finishDownload!: (bytes: Uint8Array) => void;
@@ -1352,7 +1237,7 @@ test("revocation during download cancels the batch before the next file and pend
 });
 
 test("restart before album dispatch keeps files but requires the text task again", async (t) => {
-  const f = fixture(t, { prepare: async (files) => files.map((file) => ({ name: file.name, text: "ok", images: [] })) });
+  const f = fixture(t);
   let downloads = 0;
   f.telegram.downloadFile = async () => { downloads++; return new Uint8Array(4); };
   await f.bot.handleUpdate(fileUpdate(f.update(2, ""), "first.txt", "Old task", "group"));
@@ -1367,9 +1252,8 @@ test("restart before album dispatch keeps files but requires the text task again
   assert.deepEqual(f.requests[0].attachments.map((a: any) => a.name), ["first.txt", "second.txt"]);
 });
 
-test("committed images and text survive restart and a failed follow-up rebuilds the same material context", async (t) => {
-  const prepared = [{ name: "scan.pdf", text: "The total is 42", images: [{ name: "page.png", mime: "image/png" as const, base64: "aW1hZ2U=" }] }];
-  const f = fixture(t, { prepare: async () => prepared });
+test("committed originals and text survive restart and a failed follow-up rebuilds the same material context", async (t) => {
+  const f = fixture(t);
   f.telegram.downloadFile = async () => new Uint8Array(4);
   await f.bot.handleUpdate(fileUpdate(f.update(2, ""), "scan.pdf", "Read"));
   await f.bot.drain();
@@ -1384,7 +1268,7 @@ test("committed images and text survive restart and a failed follow-up rebuilds 
   await f.bot.drain();
   assert.equal(f.requests.at(-1).threadId, undefined);
   assert.deepEqual(f.requests.at(-1).history, [
-    { role: "user", text: "Read", attachments: prepared, materials: [
+    { role: "user", text: "Read", attachments: f.requests[0].attachments, materials: [
       {id: f.store.listFiles({userId: 2, topicId: 10})[0]!.id, name: "scan.pdf"},
     ] },
     { role: "assistant", text: "answer Read" },
@@ -1392,7 +1276,7 @@ test("committed images and text survive restart and a failed follow-up rebuilds 
 });
 
 test("/model leaves pending files for the task and /new removes both pending and historical materials", async (t) => {
-  const f = fixture(t, { prepare: async (files) => files.map((file) => ({ name: file.name, text: "ok", images: [] })) });
+  const f = fixture(t);
   const downloads: string[] = [];
   f.telegram.downloadFile = async (id) => { downloads.push(id); return new Uint8Array(4); };
   await f.bot.handleUpdate(fileUpdate(f.update(1, ""), "kept.txt"));
@@ -1437,7 +1321,7 @@ test("offline photos and documents receive a repeat notice without downloads or 
 });
 
 test("a rejected album member cancels automatic analysis of the accepted subset", async (t) => {
-  const f = fixture(t, { prepare: async (files) => files.map((file) => ({ name: file.name, text: "ok", images: [] })) });
+  const f = fixture(t);
   const downloads: string[] = [];
   f.telegram.downloadFile = async (id) => { downloads.push(id); return new Uint8Array(4); };
   await f.bot.handleUpdate(fileUpdate(f.update(2, ""), "good.txt", "Read everything", "album-limit"));
@@ -1455,7 +1339,7 @@ test("a rejected album member cancels automatic analysis of the accepted subset"
 });
 
 test("invalid configuration pauses an album before download and valid reload resumes its accepted task", async (t) => {
-  const f = fixture(t, { prepare: async (files) => files.map((file) => ({ name: file.name, text: "ok", images: [] })) });
+  const f = fixture(t);
   const downloads: string[] = [];
   f.telegram.downloadFile = async (id) => { downloads.push(id); return new Uint8Array(4); };
   await f.bot.handleUpdate(fileUpdate(f.update(2, ""), "album.txt", "Read", "paused"));
@@ -1484,7 +1368,7 @@ test("unauthorized, group, and mismatched senders are rejected before inspecting
 });
 
 test("the largest photo is analyzed as an image and a caption starting with slash is a task", async (t) => {
-  const f = fixture(t, { prepare: async (files) => files.map((file) => ({ name: file.name, text: "", images: [{ name: file.name, mime: "image/jpeg", base64: "aW1hZ2U=" }] })) });
+  const f = fixture(t);
   const downloads: string[] = [];
   f.telegram.downloadFile = async (id) => { downloads.push(id); return new Uint8Array(4); };
   const photo = f.update(2, "");
@@ -1495,11 +1379,11 @@ test("the largest photo is analyzed as an image and a caption starting with slas
   await f.bot.drain();
   assert.deepEqual(downloads, ["large"]);
   assert.equal(f.requests[0].text, "/new is printed in the screenshot; explain it");
-  assert.equal(f.requests[0].attachments[0].images[0].base64, "aW1hZ2U=");
+  assert.equal(f.requests[0].attachments[0].photo, true);
 });
 
 test("a busy user's new files are rejected without download or inclusion in a later task", async (t) => {
-  const f = fixture(t, { prepare: async (files) => files.map((file) => ({ name: file.name, text: "ok", images: [] })) });
+  const f = fixture(t);
   const downloads: string[] = [];
   f.telegram.downloadFile = async (id) => { downloads.push(id); return new Uint8Array(4); };
   let finish!: (value: any) => void;
@@ -1518,7 +1402,7 @@ test("a busy user's new files are rejected without download or inclusion in a la
 });
 
 test("the request deadline also bounds an unresponsive attachment download", async (t) => {
-  const f = fixture(t, { prepare: async () => [] });
+  const f = fixture(t);
   f.writeConfig(f.configText("2", "REQUEST_TIMEOUT_MS=20"));
   await new Promise((resolve) => setTimeout(resolve, 60));
   let signal: AbortSignal | undefined;
@@ -1530,85 +1414,8 @@ test("the request deadline also bounds an unresponsive attachment download", asy
   assert.match(f.sent.at(-1)!.text, /Время обработки/i);
 });
 
-test("a corrupt PDF is rejected and the next text is a standalone task", {skip: !process.env.VERFIX_TEST_PYTHON}, async (t) => {
-  const f = fixture(t, new SandboxedAttachmentReader({pythonPath: process.env.VERFIX_TEST_PYTHON}));
-  const downloads: string[] = [];
-  f.telegram.downloadFile = async id => {
-    downloads.push(id);
-    return Buffer.from("%PDF-1.7\ntruncated");
-  };
-  const upload = fileUpdate(f.update(2, ""), "broken.pdf", "Read");
-  upload.message!.document!.mime_type = "application/pdf";
-  await f.bot.handleUpdate(upload);
-  await f.bot.drain();
-  assert.equal(f.requests.length, 0);
-  assert.match(f.sent.at(-1)!.text, /broken\.pdf.*поврежд[её]н/i);
-  await f.reopen();
-  await f.bot.handleUpdate(f.update(2, "Привет"));
-  await f.bot.drain();
-  assert.equal(f.requests[0].text, "Привет");
-  assert.equal(f.requests[0].attachments, undefined);
-  assert.deepEqual(f.requests[0].files, []);
-  assert.deepEqual(downloads, ["broken.pdf"]);
-});
-
-test("a damaged workbook does not prevent analysis of an intact file", {skip: !process.env.VERFIX_TEST_PYTHON}, async t => {
-  const f = fixture(t, new SandboxedAttachmentReader({pythonPath: process.env.VERFIX_TEST_PYTHON}));
-  const broken = readFileSync(new URL("./fixtures/attachments/invalid-shared-string.xlsx", import.meta.url));
-  f.telegram.downloadFile = async id => id.endsWith(".xlsx") ? broken : Buffer.from("Intact");
-  const upload = fileUpdate(f.update(2, ""), "broken.xlsx");
-  upload.message!.document!.file_size = broken.length;
-  await f.bot.handleUpdate(upload);
-  await f.bot.handleUpdate(fileUpdate(f.update(2, ""), "notes.txt", "Compare the files"));
-  await f.bot.drain();
-  assert.deepEqual(f.requests[0].attachments, [{name: "notes.txt", text: "Intact", images: []}]);
-  assert.deepEqual(f.requests[0].files.map((file: {name: string}) => file.name), ["notes.txt"]);
-  assert.match(f.sent.at(-1)!.text, /broken\.xlsx.*повреждён/);
-});
-
-test("the actual batch limit excludes overflow and analyzes the files that fit", async t => {
-  const f = fixture(t, {prepare: async files => files.map(file => ({name: file.name, text: "ok", images: []}))});
-  f.telegram.downloadFile = async () => new Uint8Array(17_000_000);
-  for (const name of ["first.txt", "second.txt", "overflow.txt"])
-    await f.bot.handleUpdate(fileUpdate(f.update(2, ""), name));
-  await f.bot.handleUpdate(f.update(2, "Compare"));
-  await f.bot.drain();
-  assert.deepEqual(f.requests[0].attachments.map((file: {name: string}) => file.name), ["first.txt", "second.txt"]);
-  assert.match(f.sent.at(-1)!.text, /overflow\.txt.*50 МБ.*отдельно/);
-});
-
-test("an unreadable HTML file reaches the engine as an original alongside successfully prepared text", {skip: !process.env.VERFIX_TEST_PYTHON}, async (t) => {
-  const f = fixture(t, new SandboxedAttachmentReader({pythonPath: process.env.VERFIX_TEST_PYTHON!}));
-  const html = Buffer.from("<html>\xcf\xf0\xe8\xe2\xe5\xf2</html>", "latin1");
-  const downloads: string[] = [];
-  f.telegram.downloadFile = async (id) => {
-    downloads.push(id);
-    return id === "page.html" ? html : Buffer.from("readable notes");
-  };
-  const upload = fileUpdate(f.update(2, ""), "page.html");
-  upload.message!.document!.mime_type = "text/html";
-  upload.message!.document!.file_size = html.length;
-  await f.bot.handleUpdate(upload);
-  await f.bot.handleUpdate(fileUpdate(f.update(2, ""), "notes.txt"));
-  await f.bot.handleUpdate(f.update(2, "Compare both"));
-  await f.bot.drain();
-  assert.equal(f.requests.length, 1);
-  const request = f.requests[0];
-  const original = request.files.find((file: any) => file.name === "page.html");
-  assert.deepEqual(request.attachments, [
-    {name: "page.html", text: "", images: [], originalFileId: original.id},
-    {name: "notes.txt", text: "readable notes", images: []},
-  ]);
-  assert.deepEqual(Buffer.from(request.readFile(original.id)), html);
-  await f.reopen();
-  await f.bot.handleUpdate(f.update(2, "Привет"));
-  await f.bot.drain();
-  assert.equal(f.requests[1].attachments, undefined);
-  assert.deepEqual(downloads, ["page.html", "notes.txt"]);
-});
-
 test("an explicit retry after a Telegram outage uses the original text and saved files only in its topic", async (t) => {
-  const f = fixture(t, {prepare: async files => files.map(file => ({name: file.name, text: "ok", images: []}))});
+  const f = fixture(t);
   const downloads: string[] = [];
   let available = false;
   f.telegram.downloadFile = async (id) => {
@@ -1651,9 +1458,7 @@ test("an explicit retry after a Telegram outage uses the original text and saved
 });
 
 test("a pre-upgrade interrupted attachment task retries with its saved original", async t => {
-  const f = fixture(t, {prepare: async files => files.map(file => ({
-    name: file.name, text: Buffer.from(file.bytes).toString(), images: [],
-  }))});
+  const f = fixture(t);
   const address = {userId: 2, topicId: 10};
   const alreadySaved = f.store.saveFile(address, {name: "notes.txt", mime: "text/plain", bytes: Buffer.from("Saved before upgrade")});
   const refs = [{fileId: "old-upload", name: alreadySaved.name, mime: alreadySaved.mime, source: "document" as const}];
@@ -1668,7 +1473,7 @@ test("a pre-upgrade interrupted attachment task retries with its saved original"
   await f.bot.handleUpdate(f.update(2, "/retry"));
   await f.bot.drain();
   assert.equal(f.requests[1].text, "Read");
-  assert.deepEqual(f.requests[1].attachments, [{name: "notes.txt", text: "Saved before upgrade", images: []}]);
+  assert.equal(f.requests[1].attachments[0].originalFileId, alreadySaved.id);
 });
 
 test("a malformed saved attachment request leaves neighboring topics available after restart", async t => {
@@ -1686,7 +1491,7 @@ test("a malformed saved attachment request leaves neighboring topics available a
 });
 
 test("a newer failed attachment task does not expose older failed originals to a plain message", async t => {
-  const f = fixture(t, {prepare: async () => []});
+  const f = fixture(t);
   f.telegram.downloadFile = async id => {
     if (id.startsWith("offline")) throw new TelegramError(503, "offline");
     return Buffer.from(id);
@@ -1702,24 +1507,8 @@ test("a newer failed attachment task does not expose older failed originals to a
   assert.deepEqual(f.requests[0].files, []);
 });
 
-test("an unavailable attachment reader keeps the file for /retry", {skip: !process.env.VERFIX_TEST_PYTHON}, async t => {
-  let reader = new SandboxedAttachmentReader({pythonPath: "/nonexistent/verfix-test-python"});
-  const f = fixture(t, {prepare: (files, signal) => reader.prepare(files, signal)});
-  f.telegram.downloadFile = async () => Buffer.from("Ready for analysis");
-  await f.bot.handleUpdate(fileUpdate(f.update(2, ""), "notes.txt", "Read"));
-  await f.bot.drain();
-  assert.equal(f.requests.length, 0);
-  assert.match(f.sent.at(-1)!.text, /временно недоступен.*\/retry/);
-
-  reader = new SandboxedAttachmentReader({pythonPath: process.env.VERFIX_TEST_PYTHON});
-  await f.bot.handleUpdate(f.update(2, "/retry"));
-  await f.bot.drain();
-  assert.equal(f.requests[0].text, "Read");
-  assert.equal(f.requests[0].attachments[0].text, "Ready for analysis");
-});
-
 test("a model attachment error can be retried explicitly after switching models", async (t) => {
-  const f = fixture(t, {prepare: async (files) => files.map((file) => ({name: file.name, text: "ok", images: []}))});
+  const f = fixture(t);
   f.telegram.downloadFile = async () => new Uint8Array(4);
   const original = f.engine.run;
   f.engine.run = async () => { throw new AttachmentError("Выбранная модель не принимает изображения. Выберите другую модель."); };
@@ -1735,7 +1524,7 @@ test("a model attachment error can be retried explicitly after switching models"
 });
 
 test("a captioned album rejected by the global capacity limit never becomes an implicit request queue", async (t) => {
-  const f = fixture(t, { prepare: async (files) => files.map((file) => ({ name: file.name, text: "ok", images: [] })) });
+  const f = fixture(t);
   f.writeConfig(f.configText("2", "MAX_CONCURRENT_REQUESTS=1"));
   await new Promise((resolve) => setTimeout(resolve, 60));
   f.telegram.downloadFile = async () => new Uint8Array(4);
@@ -1915,7 +1704,7 @@ test('deletion stops a running task and a failed Telegram delete stays pending w
 });
 
 test('pending files, albums and fresh model defaults are scoped to topics',async(t)=>{
-  const f=fixture(t,{prepare:async files=>files.map(x=>({name:x.name,text:Buffer.from(x.bytes).toString(),images:[]}))});
+  const f=fixture(t);
   f.telegram.downloadFile=async id=>Buffer.from(id);
   const topic=(text:string,id:number)=>{const u=f.update(1,text);u.message!.message_thread_id=id;return u;};
   const file=topic('',11);file.message!.document={file_id:'PRIVATE-WORK',file_name:'work.txt',mime_type:'text/plain'};
@@ -1926,7 +1715,7 @@ test('pending files, albums and fresh model defaults are scoped to topics',async
   assert.equal(f.requests.at(-1).attachments,undefined);
   await f.bot.handleUpdate(topic('work',11));await f.bot.drain();
   assert.equal(f.requests.at(-1).model,'chosen-model');
-  assert.equal(f.requests.at(-1).attachments[0].text,'PRIVATE-WORK');
+  assert.equal(Buffer.from(f.requests.at(-1).readFile(f.requests.at(-1).attachments[0].originalFileId)).toString(),'PRIVATE-WORK');
   await f.reopen();
   assert.equal(f.store.get(1,11).selection?.model,'chosen-model');
   assert.equal(f.store.get(1,12).selection,undefined);
@@ -2016,7 +1805,7 @@ test('the first successful request gives a confirmed new topic a single title ac
 });
 
 test('parallel topics get titles from their own tasks, including an attachment caption', {timeout: 5000}, async (t) => {
-  const f = fixture(t, {prepare: async files => files.map(file => ({name: file.name, text: 'private document', images: []}))});
+  const f = fixture(t);
   f.telegram.downloadFile = async () => new Uint8Array([1, 2, 3]);
   const renamed = new Map<number, string>();
   f.telegram.renameTopic = async (userId, topicId, title) => {
@@ -2218,34 +2007,33 @@ test('an exported file in an interrupted request is delivered on recovery withou
  assert.deepEqual(sent,['ready.csv']);assert.equal(f.requests.length,0);
 });
 
-test('a timed-out turn delivers the completed file and enforces the ten-file limit',async(t)=>{
+test('a timed-out turn delivers all twelve selected files',async(t)=>{
  const f=fixture(t);f.writeConfig(f.configText('2','REQUEST_TIMEOUT_MS=250'));
  await new Promise(r=>setTimeout(r,60));
  const sent:string[]=[];
  f.telegram.sendFile=async(chatId,file)=>{sent.push(file.name);return sent.length;};
  f.engine.run=async(request)=>{
-  for(let n=0;n<10;n++)await request.onFile!({name:n+'.csv',mime:'text/csv',bytes:Buffer.from('ready')});
-  await assert.rejects(request.onFile!({name:'11.csv',mime:'text/csv',bytes:Buffer.from('overflow')}),/10 файлов/);
+  for(let n=0;n<12;n++)await request.onFile!({name:n+'.csv',mime:'text/csv',bytes:Buffer.from('ready')});
   return new Promise(()=>{});
  };
  await f.bot.handleUpdate(f.update(2,'create files'));
  await f.bot.drain();
- assert.equal(sent.length,10);assert.ok(f.sent.some(message=>message.text.includes('Время обработки')));
+ assert.equal(sent.length,12);assert.ok(f.sent.some(message=>message.text.includes('Время обработки')));
 });
 
-test('quota rejecting a later generated image still delivers earlier persisted images and assistant explanation',async(t)=>{
+test('legacy quota settings do not discard selected images',async(t)=>{
  const f=fixture(t);f.writeConfig(f.configText('2','DIALOGUE_FILE_BYTES='+generatedPng.length));
  await new Promise(r=>setTimeout(r,60));
  f.engine.run=async()=>({text:'Chart and illustration',threadId:'thread-2',images:[{name:'one.png',mime:'image/png',bytes:generatedPng},{name:'two.png',mime:'image/png',bytes:generatedPng}]});
  await f.bot.handleUpdate(f.update(2,'two images'));await f.bot.drain();
  const images=f.sent.flatMap(message=>message.part?.kind==='image'?[message.part]:[]);
- assert.deepEqual(images.map(image=>image.name),['one.png']);
+ assert.deepEqual(images.map(image=>image.name),['one.png','two.png']);
  assert.ok(f.sent.some(message=>message.text.includes('Chart and illustration')));
- assert.ok(f.sent.some(message=>message.text.includes('заполнено')));
+
 });
 
 test('saved original documents are reused after a failed request and restart without another Telegram download',async(t)=>{
- const f=fixture(t,{prepare:async files=>files.map(file=>({name:file.name,text:'Source',images:[]}))});
+ const f=fixture(t);
  let downloads=0;
  f.telegram.downloadFile=async()=>{downloads++;return Buffer.from('source');};
  f.engine.run=async()=>{throw new Error('interrupted');};
@@ -2504,9 +2292,7 @@ function repeatPress(f: ReturnType<typeof fixture>, data: string, userId = 2, to
 }
 
 test("another variant rebuilds the context from before the task and becomes the active answer", async (t) => {
-  const f = fixture(t, { prepare: async (files) => files.map(file => ({
-    name: file.name, text: Buffer.from(file.bytes).toString(), images: [],
-  })) });
+  const f = fixture(t);
   const downloads: string[] = [];
   f.telegram.downloadFile = async id => { downloads.push(id); return Buffer.from(id); };
   f.telegram.sendFile = async (chatId, file, options) => {
@@ -2545,7 +2331,7 @@ test("another variant rebuilds the context from before the task and becomes the 
     { role: "user", text: "earlier question" },
     { role: "assistant", text: "answer 1", imageIds: [earlierImage.id], materials: [{id: earlierImage.id, name: "earlier.png"}] },
   ]);
-  assert.deepEqual(repeat.attachments.map((a: any) => a.text), ["first.txt", "second.txt"]);
+  assert.deepEqual(repeat.attachments.map((a: any) => Buffer.from(repeat.readFile(a.originalFileId)).toString()), ["first.txt", "second.txt"]);
   assert.deepEqual(repeat.files.map((file: any) => file.name), ["earlier.png", "first.txt", "second.txt"]);
   assert.deepEqual(downloads, ["first.txt", "second.txt"]);
   await f.bot.handleUpdate(f.update(2, "/text"));
@@ -2566,7 +2352,7 @@ function editMessage(f: ReturnType<typeof fixture>, original: TelegramUpdate, te
 }
 
 test("a stopped variant of a task with compacted history keeps the active answer and can be retried", {timeout: 8000}, async (t) => {
-  const f = fixture(t, {prepare: async files => files.map(({name}) => ({name, text: "new notes", images: []}))});
+  const f = fixture(t);
   f.telegram.downloadFile = async () => Buffer.from("new notes");
   f.store.put({userId: 2, topicId: 10, threadId: "old-thread", contextPressure: true, history: [
     {role: "user", text: "remember old notes", attachments: [{name: "old.txt", text: "old notes", images: []}]},
@@ -2614,14 +2400,14 @@ test("a stopped variant of a task with compacted history keeps the active answer
     assert.equal(request.threadId, undefined);
     assert.equal(request.summary, "Remember the old notes");
     assert.deepEqual(request.history, []);
-    assert.equal(request.attachments[0].text, "new notes");
+    assert.equal(request.attachments[0].name, "new.txt");
     assert.deepEqual(request.files.map(({name}: {name: string}) => name), ["new.txt", "old.txt"]);
   }
   assert.equal(f.sent.at(-1)!.text, "answer 3");
 });
 
 test("only the latest caption edit runs and the original album stays in order", async (t) => {
-  const f = fixture(t, { prepare: async files => files.map(file => ({ name: file.name, text: "material", images: [] })) });
+  const f = fixture(t);
   f.telegram.downloadFile = async () => new Uint8Array(4);
   const caption = fileUpdate(f.update(2, ""), "first.txt", "Compare", "album");
   await f.bot.handleUpdate(caption);
@@ -2654,7 +2440,7 @@ test("only the latest caption edit runs and the original album stays in order", 
 });
 
 test("an edited separate text reuses the attached file, and a failed rerun leaves the active answer and context", async (t) => {
-  const f = fixture(t, { prepare: async files => files.map(file => ({ name: file.name, text: "notes", images: [] })) });
+  const f = fixture(t);
   f.telegram.downloadFile = async () => new Uint8Array(4);
   await f.bot.handleUpdate(fileUpdate(f.update(2, "")));
   const original = f.update(2, "Read my notes");
@@ -2672,7 +2458,7 @@ test("an edited separate text reuses the attached file, and a failed rerun leave
   await f.bot.handleUpdate(repeatPress(f, button));
   await f.bot.drain();
   assert.equal(f.requests[1].text, "List the key points");
-  assert.equal(f.requests[1].attachments[0].text, "notes");
+  assert.equal(f.requests[1].attachments[0].text, "");
   assert.match(f.sent.at(-1)!.text, /Модель недоступна/);
   await f.bot.handleUpdate(f.update(2, "/text"));
   await f.bot.drain();
@@ -2742,7 +2528,7 @@ test("recovery delivers a saved partial image and keeps the active context witho
 });
 
 test("removing the only caption invalidates the previous variant and edited-text buttons", async (t) => {
-  const f = fixture(t, { prepare: async files => files.map(file => ({ name: file.name, text: "notes", images: [] })) });
+  const f = fixture(t);
   f.telegram.downloadFile = async () => new Uint8Array(4);
   const original = fileUpdate(f.update(2, ""), "notes.txt", "Read my notes");
   await f.bot.handleUpdate(original);
@@ -2789,7 +2575,7 @@ test("a partial variant can deliver its files without becoming the active answer
 });
 
 test("a mixed batch uses the intact attachment and reports the lost file", async t => {
-  const f = fixture(t, undefined, openLocalStore);
+  const f = fixture(t, openLocalStore);
   const address = { userId: 2, topicId: 10 };
   const lost = f.store.saveFile(address, { name: "missing.txt", mime: "text/plain", bytes: Buffer.from("lost") });
   const retained = f.store.saveFile(address, { name: "retained.txt", mime: "text/plain", bytes: Buffer.from("intact") });
@@ -2814,7 +2600,7 @@ test("a mixed batch uses the intact attachment and reports the lost file", async
 });
 
 test("a restarted bot clears work on /new and confirmed /delete only", async t => {
-  const f = fixture(t, undefined, openLocalStore);
+  const f = fixture(t, openLocalStore);
   const run = f.engine.run;
   const paths: string[] = [];
   f.engine.run = async request => {
@@ -2862,7 +2648,7 @@ test("access reload restricts idle environments even without a pending request",
 });
 
 test("local Telegram keeps complete originals across interruption and retries only the missing file",async t=>{
-  const f = fixture(t,undefined,openLocalStore);
+  const f = fixture(t,openLocalStore);
   f.writeConfig(f.configText("2","TELEGRAM_LOCAL_URL=http://127.0.0.1:8081\nTELEGRAM_FILES_DIR=/tmp/telegram"));
   const calls:string[] = [];
   const block = Buffer.alloc(1024*1024,23);
@@ -2892,7 +2678,7 @@ test("local Telegram keeps complete originals across interruption and retries on
 });
 
 test("local file delivery reports Telegram rejection and keeps the selected result",async t=>{
-  const f = fixture(t,undefined,openLocalStore);
+  const f = fixture(t,openLocalStore);
   f.writeConfig(f.configText("2","TELEGRAM_LOCAL_URL=http://127.0.0.1:8081\nTELEGRAM_FILES_DIR=/tmp/telegram"));
   f.engine.run = async r=>{
     await r.onThread("thread");
@@ -2913,17 +2699,18 @@ test("local file delivery reports Telegram rejection and keeps the selected resu
   assert.equal(f.store.listFiles({userId:2,topicId:10})[0]?.size,51*1024*1024);
 });
 
-test('local Telegram keeps the inline preview for small files',async t=>{
-  const f=fixture(t,{prepare:async ([file])=>[{name:file!.name,text:Buffer.from(file!.bytes).toString(),images:[]}]},openLocalStore);
+test('local Telegram also streams small originals without a preview',async t=>{
+  const f=fixture(t,openLocalStore);
   f.writeConfig(f.configText("2","TELEGRAM_LOCAL_URL=http://127.0.0.1:8081\nTELEGRAM_FILES_DIR=/tmp/telegram"));
   f.telegram.downloadStream=async function*(){yield Buffer.from("note");};
   await f.bot.handleUpdate(fileUpdate(f.update(2,""),"small.txt","read"));
   await f.bot.drain();
-  assert.equal(f.requests[0].attachments[0].text,"note");
+  assert.equal(f.requests[0].attachments[0].text,"");
+  assert.equal(Buffer.from(f.requests[0].readFile(f.requests[0].attachments[0].originalFileId)).toString(),"note");
 });
 
 test('unconfirmed local document stays in the outbox until a successful retry',async t=>{
-  const f=fixture(t,undefined,openLocalStore);
+  const f=fixture(t,openLocalStore);
   f.writeConfig(f.configText("2","TELEGRAM_LOCAL_URL=http://127.0.0.1:8081\nTELEGRAM_FILES_DIR=/tmp/telegram"));
   const address={userId:2,topicId:10};
   const file=f.store.saveFile(address,{name:'result',mime:'text/plain',bytes:Buffer.from('ready')});

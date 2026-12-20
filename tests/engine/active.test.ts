@@ -70,8 +70,31 @@ exec "${binary}" "$@" -c 'model_provider="fixture"' -c 'model_providers.fixture=
     await resume();
     console.log('Cold and resumed (ms)',Math.round(cold),Math.round(performance.now()-again));
     assert.match(output,/PASS/);
+    // Resume a pre-upload thread. Only the provider is simulated.
+    pending=''; output='';
+    const script=readFileSync('tests/fixtures/originals.py','utf8');
+    const files=['pdf','zip','xlsx','txt','jpg'].map(ext=>({id:randomUUID(),name:'sample.'+ext,
+      mime:ext==='jpg'?'image/jpeg':'application/octet-stream',size:0}));
+    const paths=files.map(file=>file.id+file.name.slice(6));
+    execFileSync('docker',['run','--rm','--pull=never','--network','none','--read-only','--cap-drop=ALL',
+      '--user',process.getuid!()+':'+process.getgid!(),'--mount','type=bind,src='+originals+',dst=/work',
+      '--tmpfs','/tmp:rw,noexec,nosuid,nodev,size=64m',process.env.VERFIX_FILES_IMAGE??'verfix-files:1',
+      'python','-I','-c',script,'create',...paths]);
+    const bytes=paths.map(path=>readFileSync(join(originals,path)));
+    files.forEach((file,i)=>{file.size=bytes[i]!.length;});
+    extra=`python -I - check ${paths.map(p=>'/work/materials/'+p).join(' ')} <<'END_SCRIPT'
+${script}
+END_SCRIPT
+`;
+    await engine.run({...request,threadId:first.threadId,files,
+      attachments:files.map(file=>({name:file.name,text:'',images:[],originalFileId:file.id,photo:file.mime==='image/jpeg'})),
+      readFile:id=>{assert.equal(id,files[4]!.id);return bytes[4]!;}});
+    assert.match(output,/PASS/,String(output));
+    assert.ok(existsSync(join(work,'edited.xlsx')) && existsSync(join(work,'detail.png')));
+    for(const [i,path] of paths.entries())assert.deepEqual(readFileSync(join(originals,path)),bytes[i]);
+    extra='';
     const names=readFileSync(join(work,'result'),'utf8').trim().split('\n');
-    assert.equal(names.length,2);
+    assert.equal(names.length,3);
     assert.equal(names[0],names[1]);
     const cid=names[0]!;
     assert.match(cid,/^[a-f0-9]{12}$/);

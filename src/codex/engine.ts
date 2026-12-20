@@ -5,15 +5,12 @@ import { homedir } from 'node:os';
 import type { DialogueAddress, ModelEngine,ModelInfo,ModelProgress,ModelRequest,ModelResponse,EngineHealth,GeneratedImage,ModelSelection,PreparedAttachment,SummaryRequest } from '../contracts.ts';
 import {
   AttachmentError,
-  ATTACHMENT_LIMITS,
   DEFAULT_MODEL_SELECTION,
   ImageGenerationError,
-  GENERATED_IMAGE_LIMITS,
   ModelContextError,
   ModelSelectionError,
   RequestStopped,
   ResponseFileError,
-  RESPONSE_FILE_LIMITS,
   isUserFacingRequestError,
 } from '../contracts.ts';
 import { compute } from '../compute/compute.ts';
@@ -22,7 +19,7 @@ import {connectEnvironment} from './bridge.ts';
 import { Rpc } from './rpc.ts';
 import { IsolatedWorkspace } from '../files/workspace.ts';
 import { nativePng } from './images.ts';
-import { SandboxedAttachmentReader } from '../attachments/reader.ts';
+import { materialName } from '../files/payloads.ts';
 import { recentHistoryStart, SUMMARY_BYTES } from '../dialogue-context.ts';
 
 export interface CodexEngineOptions {runtimeDir:string;pythonPath?:string;codexCommand?:string;execBinary?:string;}
@@ -36,36 +33,31 @@ interface ThreadCheckpoint extends DialogueAddress {
 }
 
 function validateAttachments(attachments:PreparedAttachment[]){
-  const tooLarge=()=>{throw new AttachmentError('Слишком много материалов для одного задания. Разделите материалы на части.');};
-  if(!Array.isArray(attachments)||attachments.filter(item=>!item.originalFileId).length>ATTACHMENT_LIMITS.files)tooLarge();
-  let textBytes=0,imageBytes=0;
+  if(!Array.isArray(attachments))throw new AttachmentError("Повреждена история вложений.");
   for(const attachment of attachments){
     if(typeof attachment.name!=='string'||typeof attachment.text!=='string'||!Array.isArray(attachment.images))throw new AttachmentError('Не удалось прочитать подготовленное вложение. Отправьте его повторно.');
-    textBytes+=Buffer.byteLength(attachment.text);
-    if(textBytes>ATTACHMENT_LIMITS.textBytes)tooLarge();
     for(const image of attachment.images){
-      if(typeof image.name!=='string'||!['image/png','image/jpeg'].includes(image.mime)||typeof image.base64!=='string'||!image.base64||image.base64.length%4!==0||image.base64.length>Math.ceil(ATTACHMENT_LIMITS.imageBytes/3)*4||!/^[A-Za-z0-9+/]*={0,2}$/.test(image.base64))throw new AttachmentError('Не удалось прочитать подготовленное изображение. Отправьте его повторно.');
-      // Base64 and magic bytes are cheap metadata checks. Image decoding only
-      // happens in the sandboxed AttachmentReader, never in this host process.
+      if(typeof image.name!=='string'||!['image/png','image/jpeg'].includes(image.mime)||typeof image.base64!=='string'||!image.base64||image.base64.length%4!==0||!/^[A-Za-z0-9+/]*={0,2}$/.test(image.base64))throw new AttachmentError('Не удалось прочитать подготовленное изображение. Отправьте его повторно.');
+      // Validate legacy snapshots without decoding images on the host.
       const bytes=Buffer.from(image.base64,'base64');
       if(bytes.toString('base64')!==image.base64||(image.mime==='image/png'?bytes.subarray(0,8).toString('hex')!=='89504e470d0a1a0a':bytes.subarray(0,3).toString('hex')!=='ffd8ff'))throw new AttachmentError('Не удалось прочитать подготовленное изображение. Отправьте его повторно.');
-      imageBytes+=bytes.length;
-      if(imageBytes>ATTACHMENT_LIMITS.imageBytes)tooLarge();
     }
   }
-  return {textBytes,imageBytes};
 }
 
-function attachmentInput(attachments:PreparedAttachment[]):UserInput[]{
+function attachmentInput(attachments:PreparedAttachment[], request?:ModelRequest, photos?:Map<UserInput,string>):UserInput[]{
   const input:UserInput[]=[];
   for(const attachment of attachments){
     if(attachment.originalFileId){
-      input.push({
+      const file=request?.files?.find(f=>f.id===attachment.originalFileId && !f.prepared);
+      const label:UserInput={
         type:'text',
-        text:`Attachment ${JSON.stringify(attachment.name)} has no inline preview. Its original is available as dialogue material ${JSON.stringify(attachment.originalFileId)}. `+
-          'If needed for the task, find its path in the material inventory and read it using the isolated document workspace. Report any content you could not read.',
+        text:`Attachment ${JSON.stringify(attachment.name)} (ID ${JSON.stringify(attachment.originalFileId)}). `+
+          (file ? 'Open in the isolated document workspace: /work/materials/'+materialName(file) : 'Check availability in the isolated document workspace.'),
         text_elements:[],
-      });
+      };
+      input.push(label);
+      if(attachment.photo && file?.mime==='image/jpeg') photos?.set(label,file.id);
       continue;
     }
     input.push({type:'text',text:`Attachment ${JSON.stringify(attachment.name)} (quoted user material):\n${attachment.text}`,text_elements:[]});
@@ -108,7 +100,8 @@ function restoreGeneratedImages(
   }
 }
 
-function requestInput(request:ModelRequest,rebuild:boolean):UserInput[]{
+function requestInput(request:ModelRequest,rebuild:boolean){
+  const photos=new Map<UserInput,string>();
   const input:UserInput[]=[];
   const history = rebuild && request.history ? request.history.slice(recentHistoryStart(request.history)) : [];
   const generatedImages: Array<{index: number; ids: string[]}> = [];
@@ -121,19 +114,40 @@ function requestInput(request:ModelRequest,rebuild:boolean):UserInput[]{
       const attachments=message.attachments??[];
       validateAttachments(attachments);
       const refs = message.materials?.length ? '\nMaterials: '+JSON.stringify(message.materials) : '';
-      input.push({type:'text',text:`${message.role}:\n${message.text}${refs}`,text_elements:[]},...attachmentInput(attachments));
+      input.push({type:'text',text:`${message.role}:\n${message.text}${refs}`,text_elements:[]},...attachmentInput(attachments,request,photos));
       if (message.imageIds?.length) generatedImages.push({index:input.length, ids:message.imageIds});
     }
   }
   if(input.length)input.push({type:'text',text:'Current user message:',text_elements:[]});
   const attachments=request.attachments??[];
   validateAttachments(attachments);
-  input.push({type:'text',text:request.text,text_elements:[]},...attachmentInput(attachments));
+  input.push({type:'text',text:request.text,text_elements:[]},...attachmentInput(attachments,request,photos));
   // Reserve room for the RPC envelope and scope in the 24 MiB transport cap.
   const remainingBytes = TURN_INPUT_BYTES - Buffer.byteLength(JSON.stringify(input));
   if (remainingBytes < 0) throw new AttachmentError('Слишком большой объём текущего задания для передачи Codex. Сократите запрос или разделите материалы.');
-  restoreGeneratedImages(request, input, generatedImages, remainingBytes);
-  return input;
+  return (supportsImages:boolean)=>{
+    if(!supportsImages) return input;
+    let available=remainingBytes;
+    // Insert backwards so that current photos get RPC space before older ones.
+    // Count photo insertions before each generated result when restoring history.
+    const files=new Map(request.files?.map(file=>[file.id,file]));
+    for(let i=input.length-1;i>=0;i--){
+      const id=photos.get(input[i]!);
+      if(!id || !request.readFile) continue;
+      const file=files.get(id)!;
+      const image:UserInput={type:'image',url:'data:image/jpeg;base64,'};
+      const cost=Buffer.byteLength(JSON.stringify(image))+1+4*Math.ceil(file.size/3);
+      if(cost>available) continue;
+      const bytes=Buffer.from(request.readFile(id));
+      if(bytes.subarray(0,3).toString('hex')!=='ffd8ff') continue;
+      image.url+=bytes.toString('base64');
+      input.splice(i+1,0,image);
+      for(const position of generatedImages) if(position.index>i) position.index++;
+      available-=cost;
+    }
+    restoreGeneratedImages(request,input,generatedImages,available);
+    return input;
+  };
 }
 interface CatalogModel {
   model: string;
@@ -336,7 +350,7 @@ export class CodexEngine implements ModelEngine {
         await this.deleteThread(id);id=randomUUID();dir=this.threadDir(id);state=undefined;
       }
     }
-    const input=requestInput(request,!state);
+    const buildInput=requestInput(request,!state);
     const abort=new AbortController();let markDone:()=>void=()=>{};
     if(this.closed || request.signal.aborted)throw new Error('Request cancelled');
     if(this.active.has(id))throw new Error('Dialog busy');
@@ -348,8 +362,6 @@ export class CodexEngine implements ModelEngine {
     let reusable=false;
     let workspace=new IsolatedWorkspace(request.files??[],request.workspace);
     const materials = workspace.materials;
-    const reader = new SandboxedAttachmentReader({pythonPath:this.pythonPath});
-    const recalled = {textBytes:0,imageBytes:0};
     const fileIds:string[]=[];
     let fileError:ResponseFileError|undefined;
     const materializedImages=new Map<string,string>();
@@ -379,6 +391,7 @@ export class CodexEngine implements ModelEngine {
       if (!model) throw new ModelSelectionError(modelUnavailable);
       if (!model.supportedReasoningEfforts.some(option => option.reasoningEffort === request.effort))
         throw new ModelSelectionError('Уровень рассуждения недоступен для модели этого диалога в Codex.');
+      const input=buildInput(model.inputModalities?.includes('image')??false);
       if (input.some(item => item.type === 'image') && !model.inputModalities?.includes('image'))
         throw new ModelSelectionError('Модель этого диалога не поддерживает изображения во входных данных.');
       // Report ownership before marking an existing thread as interrupted.
@@ -388,13 +401,13 @@ export class CodexEngine implements ModelEngine {
       if (abort.signal.aborted) throw new Error('Request cancelled');
       const cwd=join(dir,'empty');
       const developerInstructions='Respond to the user in ordinary Markdown. Cite web sources as descriptive Markdown links to public URLs; internal citation tokens do not render in Telegram. Use the native tools.image_gen__imagegen tool for artwork, illustrations, posters and image editing. Use isolated_compute Python for numerical calculations and scientific plots, never as a substitute for native artwork. Image generation uses the current ChatGPT authorization and its model/account limits; if the native tool is unavailable, explain that limitation. Never ask for an API key or silently switch billing routes. For image editing use num_last_images_to_include for images in this conversation only; never use local reference paths. Computations use isolated_compute only. Generated PNG attachments are already delivered with your answer; do not link local paths.';
-      const exportLimit=request.onStreamFile?'':', 50 MB each';
-      const fileInstructions=(this.pool?' Use the native terminal in /work. For a headless browser use chromium-headless-shell inside Docker.':'')+' For creating/editing documents use isolated_workspace with a shell command in /work; it can run programs and install packages (pip --target /work/packages) and access public HTTP(S) via the configured proxy. Available: Python, python-docx, openpyxl, python-pptx, reportlab, pypdf, matplotlib, LibreOffice, curl. Files in /work persist across tasks in this dialogue. Originals in /work/materials are read-only. Copy only files you edit into /work. Call export_files with paths under /work to attach completed files; files are persisted immediately and delivered even if later work fails. Explicit file requests require actual export, never just a local link or a different format. Preserve editable text/cells/slides and searchable PDF text; preserve supported formatting when editing uploads and explain unavoidable losses. Inspect source files when necessary. Do not draw artwork with code; use native image generation. Generated native images and scientific plots from this turn are copied to /work before workspace commands. Use dialogue_materials with {query:{name,offset}} to search the full inventory of this dialogue, including older uploads and outputs. Use {id} to bring a saved scan, image or document back into model input when a follow-up needs its contents. Pass a file ID from the inventory or transcript; use isolated_workspace for large files and for document editing. Keep file references scoped to this dialogue. Recent material metadata (quoted): '+JSON.stringify(materials.slice(-10))+'. Existing threads may expose only isolated_compute: in that case pass JSON in its code string, either {"command":"shell command"} to use the workspace or {"files":[{"path":"/work/report.pdf","name":"report.pdf","mime":"application/pdf"}]} to export. If dialogue_materials is unavailable on the current thread, pass its arguments as JSON in the isolated_compute code string. Normal Python code still uses the restricted numerical sandbox. Limits: 10 exported files per task'+exportLimit+'; if one fails, explain partial completion and do not silently substitute formats.';
+      const exportLimit=request.onStreamFile?'':' Cloud Telegram accepts files up to 50 MB each.';
+      const fileInstructions=(this.pool?' Use the native terminal in /work. For a headless browser use chromium-headless-shell inside Docker.':'')+' For creating/editing documents use isolated_workspace with a shell command in /work; it can run programs and install packages (pip --target /work/packages) and access public HTTP(S) via the configured proxy. Available: Python, python-docx, openpyxl, python-pptx, reportlab, pypdf, matplotlib, LibreOffice, curl. Files in /work persist across tasks in this dialogue. Originals in /work/materials are read-only. Copy only files you edit into /work. Call export_files with paths under /work to attach completed files; files are persisted immediately and delivered even if later work fails. Explicit file requests require actual export, never just a local link or a different format. Preserve editable text/cells/slides and searchable PDF text; preserve supported formatting when editing uploads and explain unavoidable losses. Inspect source files when necessary. Do not draw artwork with code; use native image generation. Generated native images and scientific plots from this turn are copied to /work before workspace commands. Use dialogue_materials with {query:{name,offset}} to search the full inventory of this dialogue, including older uploads and outputs. Use {id} for its read-only path or a legacy preview. Open originals yourself in /work/materials. Pass a file ID from the inventory or transcript; use isolated_workspace for large files and for document editing. Keep file references scoped to this dialogue. Recent material metadata (quoted): '+JSON.stringify(materials.slice(-10))+'. Existing threads may expose only isolated_compute: in that case pass JSON in its code string, either {"command":"shell command"} to use the workspace or {"files":[{"path":"/work/report.pdf","name":"report.pdf","mime":"application/pdf"}]} to export. If dialogue_materials is unavailable on the current thread, pass its arguments as JSON in the isolated_compute code string. Normal Python code still uses the restricted numerical sandbox. '+exportLimit+' If an export fails, explain partial completion and do not silently substitute formats.';
       const scope={model:request.model,permissions:'bot',approvalPolicy:'never',cwd,runtimeWorkspaceRoots:[cwd]};
       const thread=state?.nativeId
         ?await rpc.request('thread/resume',{...scope,threadId:state.nativeId,excludeTurns:true,developerInstructions:developerInstructions+fileInstructions})
-        :await rpc.request('thread/start',{...scope,allowProviderModelFallback:false,ephemeral:false,environments:[],developerInstructions:developerInstructions+fileInstructions,dynamicTools:[{type:'function',name:'isolated_compute',description:'Execute Python calculations in a temporary isolated environment with numpy, sympy, matplotlib and Pillow. Write PNG images to the prepared files /work/result.png, /work/image-2.png through image-4.png to attach them. Eight existing scratch files /work/scratch-0.txt through scratch-7.txt can hold temporary data; creating other files/directories is denied. No network, host files or subprocesses. The code receives no prior files.',inputSchema:{type:'object',properties:{code:{type:'string'}},required:['code'],additionalProperties:false}},{type:'function',name:'isolated_workspace',description:'Run a shell command in the isolated document workspace. No host files. Programs, package installation and public internet via HTTP(S) proxy are available. Files in /work survive tool calls during this task; export completed results with export_files.',inputSchema:{type:'object',properties:{command:{type:'string'}},required:['command'],additionalProperties:false}},{type:'function',name:'export_files',description:'Persist and attach completed files from /work to the current Telegram dialogue. Accepts arbitrary formats, up to 10 files per task'+exportLimit+'. Paths and symlinks cannot escape /work.',inputSchema:{type:'object',properties:{files:{type:'array',items:{type:'object',properties:{path:{type:'string'},name:{type:'string'},mime:{type:'string'}},required:['path','name','mime'],additionalProperties:false},maxItems:10}},required:['files'],additionalProperties:false}},
-          {type:'function',name:'dialogue_materials',description:'Search this dialogue’s files, or load a saved file as text and native images. Use query.name (empty lists all) and query.offset for pagination, or id for a single file.',inputSchema:{type:'object',properties:{id:{type:'string'},query:{type:'object',properties:{name:{type:'string'},offset:{type:'integer',minimum:0}},required:['name'],additionalProperties:false}},additionalProperties:false}}]});
+        :await rpc.request('thread/start',{...scope,allowProviderModelFallback:false,ephemeral:false,environments:[],developerInstructions:developerInstructions+fileInstructions,dynamicTools:[{type:'function',name:'isolated_compute',description:'Execute Python calculations in a temporary isolated environment with numpy, sympy, matplotlib and Pillow. Write PNG images to the prepared files /work/result.png, /work/image-2.png through image-4.png to attach them. Eight existing scratch files /work/scratch-0.txt through scratch-7.txt can hold temporary data; creating other files/directories is denied. No network, host files or subprocesses. The code receives no prior files.',inputSchema:{type:'object',properties:{code:{type:'string'}},required:['code'],additionalProperties:false}},{type:'function',name:'isolated_workspace',description:'Run a shell command in the isolated document workspace. No host files. Programs, package installation and public internet via HTTP(S) proxy are available. Files in /work survive tool calls during this task; export completed results with export_files.',inputSchema:{type:'object',properties:{command:{type:'string'}},required:['command'],additionalProperties:false}},{type:'function',name:'export_files',description:'Persist and attach completed files from /work to the current Telegram dialogue. Accepts arbitrary formats.'+exportLimit+' Paths and symlinks cannot escape /work.',inputSchema:{type:'object',properties:{files:{type:'array',items:{type:'object',properties:{path:{type:'string'},name:{type:'string'},mime:{type:'string'}},required:['path','name','mime'],additionalProperties:false}}},required:['files'],additionalProperties:false}},
+          {type:'function',name:'dialogue_materials',description:'Search this dialogue’s files, or get its workspace path or legacy preview. Use query.name (empty lists all) and query.offset for pagination, or id for a single file.',inputSchema:{type:'object',properties:{id:{type:'string'},query:{type:'object',properties:{name:{type:'string'},offset:{type:'integer',minimum:0}},required:['name'],additionalProperties:false}},additionalProperties:false}}]});
       if (thread.model !== request.model) throw new ModelSelectionError(modelUnavailable);
       const nativeId=thread.thread.id as string;
       // Resume keeps the original model-visible developer message. Append the
@@ -412,8 +425,8 @@ export class CodexEngine implements ModelEngine {
         try { request.onProgress?.(progress); } catch { /* The preview is independent of Codex. */ }
       };
       let contextPressure=false;
-      const images:GeneratedImage[]=[];let imageBytes=0;
-      const nativeImages=new Map<string,GeneratedImage|undefined>();let nativeBytes=0,nativeError:ImageGenerationError|undefined;
+      const images:GeneratedImage[]=[];
+      const nativeImages=new Map<string,GeneratedImage|undefined>();let nativeError:ImageGenerationError|undefined;
       const calls=new Set<string>();let computing=false;
       let finish:(x:any)=>void=()=>{},fail:(e:Error)=>void=()=>{};
       const completed=new Promise<any>((resolve,reject)=>{finish=resolve;fail=reject;});
@@ -453,17 +466,16 @@ export class CodexEngine implements ModelEngine {
             return;
           }
           if(tool==='export_files'){
-            if(!Array.isArray(args.files)||!args.files.length||args.files.length>10)throw new ResponseFileError('Укажите от 1 до 10 файлов для отправки.');
+            if(!Array.isArray(args.files)||!args.files.length)throw new ResponseFileError('Укажите файлы для отправки.');
             report({kind:'stage',stage:'documents'});
             const saved=[];const failed=[];
             for(const item of args.files){
               if(abort.signal.aborted)throw new Error('Cancelled');
               try {
-                if(fileIds.length>=RESPONSE_FILE_LIMITS.files)throw new ResponseFileError('Не более 10 файлов ответа на задание. Готовые файлы сохранены.');
-                if(!item||typeof item.path!=='string'||typeof item.name!=='string'||typeof item.mime!=='string'||!request.onFile)throw new ResponseFileError('Не удалось сохранить файл ответа.');
+                if(!item||typeof item.path!=='string'||typeof item.name!=='string'||typeof item.mime!=='string'||(!request.onFile&&!request.onStreamFile))throw new ResponseFileError('Не удалось сохранить файл ответа.');
                 const stored=request.onStreamFile
                   ? await request.onStreamFile({name:item.name,mime:item.mime,chunks:workspace.exportStream(item.path,abort.signal)})
-                  : await request.onFile(await workspace.export(item.path,item.name,item.mime,abort.signal));
+                  : await request.onFile!(await workspace.export(item.path,item.name,item.mime,abort.signal));
                 fileIds.push(stored.id);saved.push(stored);
               } catch(error) {
                 if(abort.signal.aborted)throw error;
@@ -479,22 +491,16 @@ export class CodexEngine implements ModelEngine {
             const contentItems = [];
             if(typeof args.id==='string'){
               const file = materials.find(material=>material.id===args.id);
-              if(!file||!request.readFile)throw new AttachmentError('Файл недоступен в текущем диалоге.');
-              if (!file.prepared && file.size>ATTACHMENT_LIMITS.fileBytes)
-                throw new AttachmentError('Откройте большой оригинал в /work/materials через среду документов.');
-              const bytes = request.readFile(file.id);
-              const prepared: PreparedAttachment[] = file.prepared
-                ? [JSON.parse(Buffer.from(bytes).toString('utf8')) as PreparedAttachment]
-                : await reader.prepare([{name:file.name,mime:file.mime,bytes}],abort.signal);
-              const size = validateAttachments(prepared);
-              if(size.imageBytes&&!model.inputModalities?.includes('image'))
-                throw new AttachmentError('Эта модель не поддерживает изображения. Для извлечения текста используйте среду документов.');
-              if(recalled.imageBytes+size.imageBytes>ATTACHMENT_LIMITS.imageBytes||recalled.textBytes+size.textBytes>ATTACHMENT_LIMITS.textBytes)
-                throw new AttachmentError('Достигнут лимит чтения старых материалов для задания. Используйте среду документов для нужного фрагмента.');
-              recalled.imageBytes+=size.imageBytes;
-              recalled.textBytes+=size.textBytes;
-              for(const item of attachmentInput(prepared)){
-                contentItems.push(item.type==='image'?{type:'inputImage',imageUrl:item.url}:{type:'inputText',text:item.text});
+              if(!file)throw new AttachmentError('Файл недоступен в текущем диалоге.');
+              if(file.prepared && request.readFile){
+                const legacy=[JSON.parse(Buffer.from(request.readFile(file.id)).toString('utf8')) as PreparedAttachment];
+                validateAttachments(legacy);
+                for(const item of attachmentInput(legacy)){
+                  if(item.type==='image'&&!model.inputModalities?.includes('image'))continue;
+                  contentItems.push(item.type==='image'?{type:'inputImage',imageUrl:item.url}:{type:'inputText',text:item.text});
+                }
+              }else{
+                contentItems.push({type:'inputText',text:JSON.stringify(file)});
               }
             }else{
               const {name,offset=0}=args.query??{};
@@ -510,9 +516,7 @@ export class CodexEngine implements ModelEngine {
           if(typeof args.code!=='string')throw new Error('Invalid calculation');
           report({kind:'stage',stage:'computing'});
           const result=await compute(args.code,this.pythonPath,abort.signal);
-          const bytes=result.images.reduce((sum,image)=>sum+image.bytes.length,0);
-          if(images.length+result.images.length>4||imageBytes+bytes>6*1024*1024)throw new Error();
-          imageBytes+=bytes;images.push(...result.images);
+          images.push(...result.images);
           const contentItems:any[]=[{type:'inputText',text:JSON.stringify({stdout:result.stdout,stderr:result.stderr,images:result.images.map(i=>i.name)})}];
           for(const image of result.images)contentItems.push({type:'inputImage',imageUrl:'data:image/png;base64,'+Buffer.from(image.bytes).toString('base64')});
           if(connection.alive&&!abort.signal.aborted)connection.send({id:f.id,result:{contentItems,success:result.success}});
@@ -525,7 +529,6 @@ export class CodexEngine implements ModelEngine {
         try{
           if(typeof item.id!=='string'||!item.id||item.id.length>1024)throw new ImageGenerationError('Не удалось получить корректное изображение от Codex. Попробуйте повторить запрос.');
           if(!nativeImages.has(item.id)){
-            if(nativeImages.size>=GENERATED_IMAGE_LIMITS.nativeImages)throw new ImageGenerationError('Codex вернул слишком много изображений. Попросите не более четырёх за один запрос.');
             nativeImages.set(item.id,undefined);
           }
           if(!completedItem)return;
@@ -533,9 +536,8 @@ export class CodexEngine implements ModelEngine {
             throw new ImageGenerationError(item.failure?.type==='usageLimitExceeded'?'Достигнут лимит генерации изображений Codex. Попробуйте позднее.':'Не удалось завершить генерацию изображения в Codex. Попробуйте повторить запрос.');
           }
           if(nativeImages.get(item.id))return;
-          const bytes=nativePng(item.result,GENERATED_IMAGE_LIMITS.totalBytes-nativeBytes);
-          if(nativeBytes+bytes.length>GENERATED_IMAGE_LIMITS.totalBytes)throw new ImageGenerationError('Изображения Codex слишком большие для одного ответа. Попросите меньше изображений.');
-          nativeBytes+=bytes.length;nativeImages.set(item.id,{bytes,name:'',mime:'image/png'});
+          const bytes=nativePng(item.result);
+          nativeImages.set(item.id,{bytes,name:'',mime:'image/png'});
         }catch(error){nativeError??=error instanceof ImageGenerationError?error:new ImageGenerationError('Не удалось получить корректное изображение от Codex. Попробуйте повторить запрос.');}
       };
       const recordItem=(item:any)=>{

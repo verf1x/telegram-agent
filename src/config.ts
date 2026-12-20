@@ -79,7 +79,6 @@ export class FileConfigSource implements ConfigSource {
       runtimeDir: resolve(env.RUNTIME_DIR || "./runtime"),
       maxConcurrentRequests: positive("MAX_CONCURRENT_REQUESTS", 4),
       requestTimeoutMs: positive("REQUEST_TIMEOUT_MS", 1_200_000),
-      dialogueFileBytes: positive("DIALOGUE_FILE_BYTES", 500_000_000),
       pollTimeoutSeconds: positive("POLL_TIMEOUT_SECONDS", 30, 50),
       defaultModel: DEFAULT_MODEL_SELECTION.model,
       defaultEffort: DEFAULT_MODEL_SELECTION.effort,

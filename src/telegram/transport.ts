@@ -163,7 +163,7 @@ export class TelegramApi implements TelegramTransport {
     return id;
   }
   async sendFile(chatId: ChatId, file: GeneratedFile, options: SendOptions = {}): Promise<number> {
-    if (file.bytes.byteLength > RESPONSE_FILE_LIMITS.fileBytes) throw new TelegramError(413,'file too large');
+    if (!this.#filesDir && file.bytes.byteLength > RESPONSE_FILE_LIMITS.fileBytes) throw new TelegramError(413,'file too large');
     return this.sendStoredFile(chatId,{name:file.name,blob:new Blob([Buffer.from(file.bytes)],{type:file.mime})},options);
   }
   async sendStoredFile(chatId:ChatId,file:{name:string;blob:Blob},options:SendOptions={}):Promise<number> {
@@ -194,7 +194,7 @@ export class TelegramApi implements TelegramTransport {
     if (part.kind !== 'image') throw new TelegramError(400,'invalid outgoing part');
     const bytes = Buffer.from(part.base64,'base64');
     if (part.mime !== 'image/png' || bytes.length < 24 || bytes.subarray(0,8).toString('hex') !== '89504e470d0a1a0a') throw new TelegramError(400,'invalid generated PNG');
-    if (bytes.length > 49 * 1024 * 1024) throw new TelegramError(413,'generated PNG exceeds image upload size');
+    if (!this.#filesDir && bytes.length > RESPONSE_FILE_LIMITS.fileBytes) throw new TelegramError(413,'generated PNG exceeds image upload size');
     const width = bytes.readUInt32BE(16), height = bytes.readUInt32BE(20);
     if (!width || !height) throw new TelegramError(400,'invalid generated PNG dimensions');
     const photo = bytes.length <= 10 * 1024 * 1024 && width + height <= 10000 && Math.max(width,height) / Math.min(width,height) <= 20;

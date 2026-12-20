@@ -9,7 +9,6 @@ import { openLocalStore } from './store.ts';
 import type { SqliteStore } from './store.ts';
 import { MaterialStorageError } from './files/payloads.ts';
 import { CodexEngine } from './codex/engine.ts';
-import { SandboxedAttachmentReader } from './attachments/reader.ts';
 import { TelegramApi, TelegramError } from './telegram/transport.ts';
 
 /** Linux flock releases even after SIGKILL; no stale PID-file takeover race. */
@@ -83,8 +82,7 @@ async function main(): Promise<void> {
     await chmod(database,0o600);
     const telegram = new TelegramApi(initial.botToken,initial.localTelegram);
     await telegram.requireTopics(stop.signal);
-    const attachments = new SandboxedAttachmentReader();
-    bot = createBot({config,store,engine,telegram,attachments});
+    bot = createBot({config,store,engine,telegram});
     if (stop.signal.aborted) return;
     await bot.recover();
     if (stop.signal.aborted) return;
