@@ -788,6 +788,10 @@ export class BotController implements Bot {
           ...(state.summary ? {summary: state.summary} : {}),
           files,
           ...(live ? {onProgress: (progress) => live.progress(progress)} : {}),
+          workspace: () => {
+            this.ensureActive(address,request.id,controller.signal);
+            return this.deps.store.workspace(address,request.id,files);
+          },
           readFile: id => {
             if (!availableIds.has(id)) throw new ResponseFileError("Файл недоступен в контексте задания.");
             return this.deps.store.readFile(address, id);

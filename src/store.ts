@@ -274,7 +274,11 @@ export class SqliteStore {
     const pending = this.fileKeys("SELECT file_key FROM payload_deletions");
     const id = row?.value ?? randomUUID();
     if (!row) this.db.prepare("INSERT INTO metadata(key,value) VALUES('payload_store_id',?)").run(id);
-    payloads.bind(id, referenced.size > 0 || pending.size > 0);
+    this.db.exec(`CREATE TABLE IF NOT EXISTS workspaces (
+      user_id INTEGER NOT NULL, topic_id INTEGER NOT NULL, id TEXT UNIQUE NOT NULL, PRIMARY KEY(user_id,topic_id))`);
+    const active = this.fileKeys("SELECT id AS file_key FROM workspaces");
+    payloads.bind(id, referenced.size > 0 || pending.size > 0 || active.size > 0);
+    if (payloads instanceof DirectoryPayloads) payloads.recoverWork(active);
     payloads.recover(referenced, pending);
     if (pending.size) {
       const queued = this.db.prepare("SELECT DISTINCT user_id,topic_id FROM payload_deletions").all() as DialogueRow[];
@@ -475,6 +479,7 @@ export class SqliteStore {
       delete state.migration;
       if (state.threadId) state.legacyBinding = true;
       this.writeDialogue(state, false);
+      if (this.payloads) this.db.prepare("UPDATE workspaces SET topic_id=? WHERE user_id=? AND topic_id=0").run(topicId,userId);
       this.db.prepare("UPDATE dialogue_files SET topic_id=? WHERE user_id=? AND topic_id=0").run(topicId,userId);
       this.db.prepare("DELETE FROM dialogues WHERE user_id=? AND topic_id=0").run(userId);
       return true;
@@ -572,6 +577,27 @@ export class SqliteStore {
     this.db.prepare("DELETE FROM broadcasts WHERE id=?").run(id);
     this.notifyWork();
   }
+  workspace(address: DialogueAddress, requestId: string, visible: DialogueFile[]) {
+    const storage = this.payloads;
+    if (!(storage instanceof DirectoryPayloads)) return;
+    const {userId, topicId = 0} = address;
+    const request = this.get(address).request;
+    if (!request || request.id !== requestId || request.stopped || request.revoked)
+      throw new StoredFileUnavailableError();
+    const ids = new Set(visible.filter(file => !file.prepared).map(file => file.id));
+    const files = (this.db.prepare(`SELECT id,name,size,file_key FROM dialogue_files
+      WHERE user_id=? AND topic_id=? AND prepared=0`).all(userId, topicId) as
+      Array<{id:string; name:string; size:number; file_key:string}>).filter(file => ids.has(file.id));
+    if (ids.size !== files.length) throw new StoredFileUnavailableError();
+    const row = this.db.prepare("SELECT id FROM workspaces WHERE user_id=? AND topic_id=?")
+      .get(userId, topicId) as {id:string} | undefined;
+    const id = row?.id ?? randomUUID();
+    if (!row) {
+      storage.createWork(id);
+      this.db.prepare("INSERT INTO workspaces VALUES(?,?,?)").run(userId, topicId, id);
+    }
+    return storage.workspace(id, files);
+  }
   listFiles(user: number | DialogueAddress): DialogueFile[] {
     const address = typeof user === "number" ? {userId:user} : user;
     const files = this.db.prepare("SELECT id,name,mime,size,prepared,file_key FROM dialogue_files WHERE user_id=? AND topic_id=? ORDER BY rowid")
@@ -654,6 +680,9 @@ export class SqliteStore {
         SELECT user_id,topic_id,file_key FROM dialogue_files
         WHERE user_id=? AND topic_id=? AND file_key IS NOT NULL
         ON CONFLICT DO NOTHING`).run(userId, topicId);
+      this.db.prepare(`INSERT INTO payload_deletions(user_id,topic_id,file_key)
+        SELECT user_id,topic_id,'.work-' || id FROM workspaces WHERE user_id=? AND topic_id=?`).run(userId, topicId);
+      this.db.prepare("DELETE FROM workspaces WHERE user_id=? AND topic_id=?").run(userId, topicId);
       this.deleteFileRows(address);
     });
     this.completePayloadDeletions(address, payloads);

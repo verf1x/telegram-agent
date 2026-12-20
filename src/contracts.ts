@@ -231,6 +231,7 @@ export interface ModelRequest extends ModelSelection {
   summary?: string;
   attachments?: PreparedAttachment[];
   files?: DialogueFile[];
+  workspace?: () => {work:string; originals:string} | undefined;
   readFile?: (id: string) => Uint8Array;
   /** Persist each completed file before the agent continues or the request ends. */
   onFile?: (file: GeneratedFile) => Promise<DialogueFile>;

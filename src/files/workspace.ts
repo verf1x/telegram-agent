@@ -1,10 +1,11 @@
 import {spawn} from 'node:child_process';
-import {mkdtemp,mkdir,writeFile,chmod,rm} from 'node:fs/promises';
+import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
-import type {DialogueFile,GeneratedFile} from '../contracts.ts';
+import type {DialogueFile,GeneratedFile,ModelRequest} from '../contracts.ts';
 import {RESPONSE_FILE_LIMITS,ResponseFileError} from '../contracts.ts';
+import {materialName} from './payloads.ts';
 import {startEgress} from './egress.ts';
 
 const unavailable='Изолированная среда документов недоступна. Попросите владельца проверить Docker и образ verfix-files:1.';
@@ -34,17 +35,15 @@ finally: os.close(fd)
 /** Host arguments and mounts are application-owned; commands run only in Docker. */
 export class IsolatedWorkspace {
   private readonly name='verfix-files-'+randomUUID();
-  private directory?:string;
   private socketDirectory?:string;
   private egressClose?:()=>Promise<void>;
   private ready?:Promise<void>;
   private closed=false;
   readonly materials:Array<DialogueFile & {path?:string}>;
-  private readonly readFile:(id:string)=>Uint8Array;
-  private readonly stagingRoot:string;
-  constructor(files:DialogueFile[],readFile:(id:string)=>Uint8Array,stagingRoot=tmpdir()) {
-    this.materials=files.map(file=>file.prepared?file:{...file,path:'/work/materials/'+file.id+(/\.[a-z0-9]{1,12}$/i.exec(file.name)?.[0].toLowerCase()??'')});
-    this.readFile=readFile;this.stagingRoot=stagingRoot;
+  private readonly mounts:ModelRequest['workspace'];
+  constructor(files:DialogueFile[],mounts?:ModelRequest['workspace']) {
+    this.materials=files.map(file=>file.prepared?file:{...file,path:'/materials/'+materialName(file)});
+    this.mounts=mounts;
   }
   private async docker(args:string[],signal:AbortSignal|undefined,maxBytes=131072,input?:Uint8Array):Promise<{code:number;bytes:Buffer}> {
     if(signal?.aborted)throw new Error('Cancelled');
@@ -63,23 +62,22 @@ export class IsolatedWorkspace {
   }
   private async start(signal:AbortSignal) {
     if(this.closed)throw new Error('Workspace closed');
-    await mkdir(this.stagingRoot,{recursive:true,mode:0o700});
-    this.directory=await mkdtemp(join(this.stagingRoot,'verfix-workspace-'));
-    const materials=join(this.directory,'materials');await mkdir(materials,{mode:0o755});await chmod(materials,0o755);
-    for(const file of this.materials){
-      if(!file.path)continue;
-      if(!/^[a-f0-9-]{36}$/.test(file.id))throw new Error('Invalid material');
-      const name=file.path.split('/').at(-1)!;
-      await writeFile(join(materials,name),this.readFile(file.id),{mode:0o444});await chmod(join(materials,name),0o444);
-    }
+    const directories = this.mounts?.();
+    const uid = process.getuid?.();
+    const gid = process.getgid?.();
+    if (directories && (!uid || !gid || /[,"\n]/.test(directories.work + directories.originals)))
+      throw new ResponseFileError(unavailable);
+    const storage = directories ? [
+      '--user', uid+':'+gid,
+      '--mount', `type=bind,src=${directories.work},dst=/work`,
+      '--mount', `type=bind,src=${directories.originals},dst=/materials,readonly`,
+    ] : ['--user','65534:65534','--tmpfs','/work:rw,nosuid,nodev,size=640m,mode=1777'];
     // AF_UNIX paths are limited to 107 bytes, independent of runtime path.
     // Only the socket lives here; document bytes stay under the dialogue root.
     this.socketDirectory=await mkdtemp(join(tmpdir(),'vfx-'));
     const socket=join(this.socketDirectory,'egress.sock');this.egressClose=await startEgress(socket);
-    const result=await this.docker(['run','--detach','--pull=never','--name',this.name,'--label','verfix.workspace=true','--rm','--network','none','--read-only','--cap-drop=ALL','--security-opt=no-new-privileges','--user','65534:65534','--memory=1g','--memory-swap=1g','--cpus=1','--pids-limit=128','--ulimit','nofile=256:256','--tmpfs','/work:rw,nosuid,nodev,size=640m,mode=1777','--tmpfs','/tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777','--mount',`type=bind,src=${materials},dst=/materials,readonly`,'--mount',`type=bind,src=${socket},dst=/run/egress.sock,readonly`,'verfix-files:1'],signal);
+    const result=await this.docker(['run','--detach','--pull=never','--name',this.name,'--label','verfix.workspace=true','--rm','--network','none','--read-only','--cap-drop=ALL','--security-opt=no-new-privileges',...storage,'--memory=1g','--memory-swap=1g','--cpus=1','--pids-limit=128','--ulimit','nofile=256:256','--tmpfs','/tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777','--mount',`type=bind,src=${socket},dst=/run/egress.sock,readonly`,'verfix-files:1'],signal);
     if(result.code)throw new ResponseFileError(unavailable);
-    const setup=await this.docker(['exec',this.name,'/bin/sh','-c','mkdir -p /work/materials; for file in /materials/*; do [ -e "$file" ] || continue; cp "$file" /work/materials/ || exit 1; done'],signal);
-    if(setup.code)throw new ResponseFileError(unavailable);
   }
   private async ensure(signal:AbortSignal){this.ready??=this.start(signal);await this.ready;if(this.closed||signal.aborted)throw new Error('Workspace closed');}
   async run(command:string,signal:AbortSignal):Promise<{code:number;output:string}> {
@@ -97,7 +95,7 @@ export class IsolatedWorkspace {
   }
   async addImage(file:GeneratedFile,signal:AbortSignal):Promise<string>{
     await this.ensure(signal);
-    const path='/work/materials/'+randomUUID()+'.png';
+    const path='/work/'+randomUUID()+'.png';
     const result=await this.docker(['exec','-i',this.name,'/usr/local/bin/python','-I','-c','import sys; open(sys.argv[1],"wb").write(sys.stdin.buffer.read())',path],signal,file.bytes.length,file.bytes);
     if(result.code)throw new ResponseFileError(unavailable);
     return path;
@@ -105,7 +103,6 @@ export class IsolatedWorkspace {
   async close():Promise<void> {
     this.closed=true;
     await this.ready?.catch(()=>{});
-    if(this.directory){await this.egressClose?.();await this.docker(['rm','--force',this.name],undefined).catch(()=>{});await rm(this.directory,{recursive:true,force:true});}
-    if(this.socketDirectory)await rm(this.socketDirectory,{recursive:true,force:true});
+    if(this.socketDirectory){await this.egressClose?.();await this.docker(['rm','--force',this.name],undefined).catch(()=>{});await rm(this.socketDirectory,{recursive:true,force:true});}
   }
 }

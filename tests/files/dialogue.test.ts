@@ -1,0 +1,169 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { backup, DatabaseSync } from 'node:sqlite';
+import { linkSync, unlinkSync, mkdtempSync, rmSync, readFileSync, writeFileSync, readdirSync, statSync, existsSync, symlinkSync, cpSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { openLocalStore, SqliteStore } from '../../src/store.ts';
+
+const address = {userId: 2, topicId: 10};
+const file = (text: string) => ({name:'same.txt', mime:'text/plain', bytes:Buffer.from(text)});
+const state = {...address, history:[{role:'user' as const, text:'only surviving text'}], threadId:'old',
+  request:{id:'task', text:'continue', started:1}};
+
+test('a restored legacy dialogue keeps its session, originals, results and work after restart', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'dialogue-'));
+  t.after(() => rmSync(root, {recursive:true, force:true}));
+  const old = join(root, 'old');
+  const previous = new SqliteStore(old);
+  previous.put(state);
+  const a = previous.saveAttachment(address, 'task', 'telegram', file('input'));
+  const b = previous.saveResponseFile(address, 'task', file('output'));
+  previous.close();
+  const path = join(root, 'copy');
+  const db = new DatabaseSync(old, {readOnly:true});
+  try { await backup(db, path); } finally { db.close(); }
+  let store = openLocalStore(path);
+  const mounts = store.workspace(address, 'task', [a,b])!;
+  assert.deepEqual(readdirSync(mounts.originals).sort(), [a.id+'.txt', b.id+'.txt'].sort());
+  assert.equal(readFileSync(join(mounts.originals,a.id+'.txt'),'utf8'),'input');
+  assert.equal(readFileSync(join(mounts.originals,b.id+'.txt'),'utf8'),'output');
+  writeFileSync(join(mounts.work,'draft'),'progress');
+  store.close();
+
+  const restored = join(root,'restored');
+  cpSync(path,restored);
+  cpSync(path+'.files', restored+'.files', {recursive:true});
+  store = openLocalStore(restored);
+  t.after(() => store.close());
+  assert.deepEqual(store.get(address), {...state, request:{...state.request,savedAttachments:{telegram:a.id},fileIds:[b.id]}});
+  const next = store.workspace(address,'task',[a])!;
+  assert.equal(readFileSync(join(next.work,'draft'),'utf8'),'progress');
+  assert.deepEqual(readdirSync(next.originals), [a.id+'.txt']);
+  assert.equal(Buffer.from(store.readFile(address,b.id)).toString(),'output');
+});
+
+test('reset and deletion detach only the current workspace and reject late requests', t => {
+  const root = mkdtempSync(join(tmpdir(), 'dialogue-'));
+  t.after(() => rmSync(root, {recursive:true, force:true}));
+  const path = join(root, 'db');
+  const store = openLocalStore(path);
+  t.after(() => store.close());
+  const neighbour = {...state,topicId:11};
+  const other = {...state,userId:3};
+  for (const owner of [state, neighbour, other]) store.put(owner);
+  const a = store.saveFile(address,file('secret'));
+  const mounts = store.workspace(address,'task',[a])!;
+  assert.equal(statSync(join(mounts.originals,a.id+'.txt')).ino,statSync(join(path+'.files',a.id)).ino);
+  for (const owner of [neighbour,other]) {
+    assert.throws(() => store.workspace(owner,'task',[a]));
+    assert.throws(() => store.readFile(owner,a.id));
+  }
+  const adjacent = store.workspace(neighbour,'task',[])!;
+  const outside = join(adjacent.work,'draft');
+  writeFileSync(outside,'keep');
+  symlinkSync(adjacent.work,join(mounts.work,'escape'));
+  store.put({...address,history:[]});
+  store.deleteFiles(address);
+  assert.ok(!existsSync(mounts.work) && !existsSync(mounts.originals));
+  store.put({...state,request:{...state.request,id:'new'}});
+  assert.throws(() => store.workspace(address,'task',[]));
+  assert.throws(() => store.saveResponseFile(address,'task',file('late')));
+  const fresh = store.workspace(address,'new',[])!;
+  assert.notEqual(fresh.work,mounts.work);
+  store.remove(address);
+  assert.ok(!existsSync(fresh.work));
+  assert.equal(readFileSync(outside,'utf8'),'keep');
+});
+
+test('Docker reopens the draft, mounts only selected originals read-only and refuses nested links',
+  {skip:!process.env.VERFIX_TEST_FILES}, async t => {
+  const {IsolatedWorkspace} = await import('../../src/files/workspace.ts');
+  const root = mkdtempSync(join(tmpdir(), 'dialogue-'));
+  t.after(() => rmSync(root, {recursive:true, force:true}));
+  const store = openLocalStore(join(root,'db'));
+  t.after(() => store.close());
+  store.put(state);
+  const a = store.saveFile(address,file('source'));
+  const b = store.saveFile(address,file('hidden'));
+  const open = () => new IsolatedWorkspace([a], () => store.workspace(address,'task',[a]));
+  const signal = new AbortController().signal;
+  const one = open();
+  try {
+    const path = one.materials[0]!.path!;
+    const result = await one.run(`test ! -e /materials/${b.id}.txt && cat ${path} > draft && ! echo bad > ${path}`,signal);
+    assert.equal(result.code,0,result.output);
+  } finally { await one.close(); }
+  const two = open();
+  try {
+    const result = await two.run('cat draft && ln -s /materials link',signal);
+    assert.equal(result.output,'source');
+    await assert.rejects(two.export('/work/link/'+a.id+'.txt','secret','text/plain',signal));
+    assert.equal(Buffer.from(store.readFile(address,a.id)).toString(),'source');
+  } finally { await two.close(); }
+});
+
+test('foreign links cannot substitute for an original or the work directory', t => {
+  const root = mkdtempSync(join(tmpdir(), 'dialogue-'));
+  t.after(() => rmSync(root, {recursive:true, force:true}));
+  const path = join(root, 'db');
+  const store = openLocalStore(path);
+  t.after(() => store.close());
+  store.put(state);
+  const a = store.saveFile(address,file('secret'));
+  const original = join(path+'.files',a.id);
+  const outside = join(root,'outside');
+  writeFileSync(outside,'unsafe');
+  unlinkSync(original);
+  for (const link of [linkSync,symlinkSync]) {
+    link(outside,original);
+    assert.throws(() => store.readFile(address,a.id));
+    assert.deepEqual(store.listFiles(address),[]);
+    assert.throws(() => store.workspace(address,'task',[a]));
+    unlinkSync(original);
+  }
+  const {work} = store.workspace(address,'task',[])!;
+  rmSync(work,{recursive:true});
+  symlinkSync(root,work);
+  assert.throws(() => store.workspace(address,'task',[]));
+  store.remove(address);
+  assert.equal(readFileSync(outside,'utf8'),'unsafe');
+});
+
+test('interrupted migration retains prepared-only records and legacy topic ownership', t => {
+  const root = mkdtempSync(join(tmpdir(), 'dialogue-'));
+  t.after(() => rmSync(root, {recursive:true, force:true}));
+  const path = join(root, 'db');
+  const old = new SqliteStore(path);
+  const legacy = {userId:2,history:[],request:state.request,threadId:'legacy'};
+  old.put(legacy);
+  const a = old.saveFile(legacy,file('one'));
+  const b = old.saveFile(legacy,file('two'));
+  const id = '11111111-1111-4111-8111-111111111111';
+  const attachment = {name:'scan.pdf',text:'surviving text',images:[]};
+  old.putCompacted(legacy,[{id,name:attachment.name,attachment}]);
+  old.close();
+  const db = new DatabaseSync(path);
+  try {
+    db.exec(`CREATE TRIGGER interrupt BEFORE UPDATE OF file_key ON dialogue_files
+      WHEN (SELECT count(*) FROM dialogue_files WHERE file_key IS NOT NULL)=1
+      BEGIN SELECT RAISE(ABORT,'interrupted'); END`);
+    assert.throws(() => openLocalStore(path),/interrupted/);
+    db.exec('DROP TRIGGER interrupt');
+  } finally { db.close(); }
+  let store = openLocalStore(path);
+  const {work} = store.workspace(legacy,'task',store.listFiles(legacy))!;
+  writeFileSync(join(work,'draft'),'retained');
+  assert.equal(store.moveLegacy(2,10),true);
+  store.close();
+  store = openLocalStore(path);
+  t.after(() => store.close());
+  assert.deepEqual(store.listFiles(legacy),[]);
+  assert.equal(store.get(address).threadId,'legacy');
+  const mounts = store.workspace(address,'task',store.listFiles(address))!;
+  assert.equal(mounts.work,work);
+  assert.deepEqual(readdirSync(mounts.originals).sort(),[a.id+'.txt',b.id+'.txt'].sort());
+  assert.equal(readFileSync(join(mounts.originals,a.id+'.txt'),'utf8'),'one');
+  assert.equal(readFileSync(join(mounts.originals,b.id+'.txt'),'utf8'),'two');
+  assert.deepEqual(JSON.parse(Buffer.from(store.readFile(address,id)).toString()),attachment);
+});

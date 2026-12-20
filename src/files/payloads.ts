@@ -1,8 +1,9 @@
 import {
   chmodSync, closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync,
-  readdirSync, unlinkSync, writeFileSync,
+  readdirSync, linkSync, rmSync, unlinkSync, writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import type { Stats } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 
 const fileKey = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 
@@ -24,9 +25,15 @@ function syncDirectory(path: string): void {
   finally { closeSync(fd); }
 }
 
+export function materialName(file: {id: string; name: string}): string {
+  const id = fileKey.test(file.id) ? file.id : Buffer.from(file.id).toString("base64url");
+  return id + (/\.[a-z0-9]{1,12}$/i.exec(file.name)?.[0].toLowerCase() ?? "");
+}
+
 export class DirectoryPayloads {
   private readonly directory: string;
-  constructor(directory: string) { this.directory = directory; }
+  private readonly links = new Map<string, string>();
+  constructor(directory: string) { this.directory = resolve(directory); }
 
   bind(id: string, hasFiles: boolean): void {
     if (!fileKey.test(id)) throw new MaterialStorageError();
@@ -46,8 +53,55 @@ export class DirectoryPayloads {
     syncDirectory(dirname(this.directory));
   }
 
+  private folder(prefix: string, id: string): string {
+    if (!fileKey.test(id) || !lstatSync(this.directory).isDirectory()) throw new MaterialStorageError();
+    return join(this.directory, prefix + id);
+  }
+
+  createWork(id: string): void {
+    mkdirSync(this.folder(".work-", id), { mode: 0o700 });
+    syncDirectory(this.directory);
+  }
+
+  recoverWork(active: Set<string>): void {
+    this.links.clear();
+    // Views contain only derived links. A backup may have expanded them to copies.
+    for (const entry of readdirSync(this.directory)) {
+      if (entry.startsWith(".view-") && fileKey.test(entry.slice(6)))
+        rmSync(join(this.directory, entry), {recursive:true, force:true});
+      if (entry.startsWith(".work-") && fileKey.test(entry.slice(6)) && !active.has(entry.slice(6)))
+        this.removeWork(entry.slice(6));
+    }
+    for (const id of active) {
+      if (!lstatSync(this.folder(".work-", id)).isDirectory()) throw new MaterialStorageError();
+    }
+  }
+
+  removeWork(id: string): void {
+    for (const prefix of [".view-", ".work-"])
+      rmSync(this.folder(prefix, id), {recursive:true, force:true});
+    syncDirectory(this.directory);
+  }
+
+  workspace(id: string, files: Array<{id:string; name:string; file_key:string; size:number}>) {
+    const work = this.folder(".work-", id);
+    if (!lstatSync(work).isDirectory()) throw new MaterialStorageError();
+    const originals = this.folder(".view-", id);
+    rmSync(originals, {recursive:true, force:true});
+    mkdirSync(originals, {mode:0o700});
+    for (const file of files) {
+      const path = this.path(file.file_key);
+      const info = lstatSync(path);
+      if (!info.isFile() || info.nlink !== 1 || info.size !== file.size) throw new MaterialStorageError();
+      const destination = join(originals, materialName(file));
+      linkSync(path, destination);
+      this.links.set(file.file_key, destination);
+    }
+    return {work, originals};
+  }
+
   private path(key: string): string {
-    if (!fileKey.test(key)) throw new MaterialStorageError();
+    if (!fileKey.test(key) || !lstatSync(this.directory).isDirectory()) throw new MaterialStorageError();
     return join(this.directory, key);
   }
 
@@ -64,10 +118,19 @@ export class DirectoryPayloads {
     syncDirectory(this.directory);
   }
 
+  private trusted(key: string, file: Stats): boolean {
+    if (!file.isFile()) return false;
+    if (file.nlink === 1) return true;
+    const link = this.links.get(key);
+    if (!link || file.nlink !== 2 || !lstatSync(dirname(link)).isDirectory()) return false;
+    const view = lstatSync(link);
+    return view.dev === file.dev && view.ino === file.ino;
+  }
+
   available(key: string, size: number): boolean {
     try {
       const file = lstatSync(this.path(key));
-      return file.isFile() && file.size === size;
+      return this.trusted(key, file) && file.size === size;
     } catch (error) {
       // Keep transient filesystem errors eligible for retry when the bytes are requested.
       return !isUnavailablePayload(error);
@@ -77,7 +140,7 @@ export class DirectoryPayloads {
   read(key: string): Uint8Array {
     const fd = openSync(this.path(key), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
-      if (!fstatSync(fd).isFile()) throw new MaterialStorageError();
+      if (!this.trusted(key, fstatSync(fd))) throw new MaterialStorageError();
       return readFileSync(fd);
     } finally { closeSync(fd); }
   }
@@ -85,6 +148,11 @@ export class DirectoryPayloads {
   remove(keys: string[]): void {
     if (!keys.length) return;
     for (const key of keys) {
+      if (key.startsWith(".work-")) {
+        this.removeWork(key.slice(6));
+        continue;
+      }
+      this.links.delete(key);
       try { unlinkSync(this.path(key)); }
       catch (error) { if (!hasCode(error, "ENOENT")) throw error; }
     }

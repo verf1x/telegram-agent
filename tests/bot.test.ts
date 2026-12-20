@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FileConfigSource } from "../src/config.ts";
@@ -263,7 +263,7 @@ test("Stop during PDF preparation preserves the source for an explicit retry", {
 });
 
 test("a stopped turn keeps earlier context and saved files while late results and stops are ignored", {timeout: 7000}, async (t) => {
-  const f = fixture(t);
+  const f = fixture(t, undefined, openLocalStore);
   await f.bot.handleUpdate(f.update(2, "previous answer"));
   await f.bot.drain();
   f.sent.length = 0;
@@ -284,6 +284,7 @@ test("a stopped turn keeps earlier context and saved files while late results an
     await request.onThread(id);
     if (request.text === "cancel me") {
       oldSignal = request.signal;
+      writeFileSync(join(request.workspace!()!.work, "draft"), "unfinished");
       await request.onFile!({name: "saved.csv", mime: "text/csv", bytes: Buffer.from("saved before stop")});
       saved.resolve();
       await releaseOld.promise;
@@ -292,6 +293,7 @@ test("a stopped turn keeps earlier context and saved files while late results an
     }
     if (request.text === "new task") {
       newSignal = request.signal;
+      assert.equal(readFileSync(join(request.workspace!()!.work, "draft"), "utf8"), "unfinished");
       await releaseNew.promise;
     }
     return {text: `answer ${request.text}`, threadId: id, images: []};
@@ -2809,4 +2811,41 @@ test("a mixed batch uses the intact attachment and reports the lost file", async
   assert.equal(f.requests[1].attachments, undefined);
   assert.deepEqual(f.requests[1].files.map((file: {name: string}) => file.name), [retained.name]);
   assert.equal(f.sent.at(-1)!.text, "answer Привет");
+});
+
+test("a restarted bot clears work on /new and confirmed /delete only", async t => {
+  const f = fixture(t, undefined, openLocalStore);
+  const run = f.engine.run;
+  const paths: string[] = [];
+  f.engine.run = async request => {
+    const {work} = request.workspace!()!;
+    paths.push(work);
+    writeFileSync(join(work, "draft"), request.text);
+    return run(request);
+  };
+  const send = async (text: string, topic = 10) => {
+    const update = f.update(2, text);
+    update.message!.message_thread_id = topic;
+    await f.bot.handleUpdate(update);
+    await f.bot.drain();
+  };
+  await send("first");
+  await send("other", 11);
+  await f.reopen();
+  await send("continue");
+  assert.equal(paths[0], paths[2]);
+  await send("/new");
+  assert.equal(existsSync(paths[0]!), false);
+  assert.throws(() => f.requests[0].workspace());
+  await send("fresh");
+  await send("/delete");
+  assert.equal(existsSync(paths[3]!), true);
+  const update = f.update(2, "");
+  const data = f.sent.at(-1)!.options.reply_markup.inline_keyboard[0][0].callback_data;
+  await f.bot.handleUpdate({update_id:update.update_id, callback_query:{
+    id:"confirm", from:{id:2}, message:update.message!, data,
+  }});
+  await f.bot.drain();
+  assert.equal(existsSync(paths[3]!), false);
+  assert.equal(readFileSync(join(paths[1]!, "draft"), "utf8"), "other");
 });
