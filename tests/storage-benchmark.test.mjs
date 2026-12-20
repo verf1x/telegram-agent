@@ -309,11 +309,11 @@ for (const [outcome, reopen] of [
           remove(keys);
           throw new Error("test failure after unlink");
         });
-        assert.throws(() => store.putCompacted(state, archive), /test state rejected/);
+        assert.throws(() => store.saveLegacyPreviews(state, archive), /test state rejected/);
         failure.mock.restore();
         database.exec("DROP TRIGGER reject_archive_state");
       } finally { database.close(); }
-      store.putCompacted(state, archive);
+      store.saveLegacyPreviews(state, archive);
       if (!reopen) {
         store.deleteFiles(state);
         assert.deepEqual(folder.fileKeys(), []);

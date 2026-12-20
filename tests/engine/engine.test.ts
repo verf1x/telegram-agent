@@ -1,10 +1,20 @@
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir,mkdtemp,rm,readFile,writeFile,truncate } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join,resolve } from 'node:path';
 import { CodexEngine } from '../../src/codex/engine.ts';
 import { RequestStopped, type ModelProgress } from '../../src/contracts.ts';
+
+// The RPC fixture must never inherit an operator profile.
+const originalHome=process.env.HOME;
+const profile=await mkdtemp(join(tmpdir(),'verfix-fixture-home-'));
+process.env.HOME=profile;
+after(async()=>{
+  if(originalHome===undefined)delete process.env.HOME;
+  else process.env.HOME=originalHome;
+  await rm(profile,{recursive:true,force:true});
+});
 
 const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jhH8AAAAASUVORK5CYII=';
 test('native input includes complete prepared material and references to originals in attachment order',async()=>{
@@ -153,6 +163,8 @@ test('a failed resume never starts a replacement or exposes provider details',as
  await writeFile(join(runtimeDir,'codex','dialogs',first.threadId,'home','reject-resume'),'1');
  const follow={...base,threadId:first.threadId,text:'recall'};
  await assert.rejects(engine.run(follow),(error:Error)=>/продолжить диалог/.test(error.message)&&!error.message.includes('PRIVATE'));
+ assert.equal((await engine.run(follow)).text,'OLD');
+ await assert.rejects(engine.run({...follow,requestId:'failed',text:'reject-start'}),/Codex request failed/);
  assert.equal((await engine.run(follow)).text,'OLD');
 });
 

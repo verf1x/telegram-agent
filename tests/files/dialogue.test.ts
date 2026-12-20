@@ -87,11 +87,12 @@ test('Docker reopens the draft, mounts only selected originals read-only and ref
   store.put(state);
   const a = store.saveFile(address,file('source'));
   const b = store.saveFile(address,file('hidden'));
-  const open = () => new IsolatedWorkspace([a], () => store.workspace(address,'task',[a]));
+  const open = () => new IsolatedWorkspace(() => store.workspace(address,'task',[a]));
   const signal = new AbortController().signal;
   const one = open();
   try {
-    const path = one.materials[0]!.path!;
+    const index = await one.run('cat /work/materials/index.json',signal);
+    const [{path}]=JSON.parse(index.output);
     assert.equal(path,'/work/materials/'+a.id+'.txt');
     const result = await one.run(`test ! -e /work/materials/${b.id}.txt && cat ${path} > draft && ! echo bad > ${path}`,signal);
     assert.equal(result.code,0,result.output);
@@ -146,7 +147,7 @@ test('interrupted migration retains prepared-only records and legacy topic owner
   const b = old.saveFile(legacy,file('two'));
   const id = '11111111-1111-4111-8111-111111111111';
   const attachment = {name:'scan.pdf',text:'surviving text',images:[]};
-  old.putCompacted(legacy,[{id,name:attachment.name,attachment}]);
+  old.saveLegacyPreviews(legacy,[{id,name:attachment.name,attachment}]);
   old.close();
   const db = new DatabaseSync(path);
   try {

@@ -24,6 +24,7 @@ export interface CodexEngineOptions {runtimeDir:string;codexCommand?:string;exec
 type UserInput = {type:'text';text:string;text_elements:[]} | {type:'image';url:string};
 interface ThreadCheckpoint extends DialogueAddress {
   nativeId: string;
+  hasExportTool?: boolean;
   status: 'running' | 'completed';
   requestId?: string | undefined;
   turnId?: string;
@@ -68,7 +69,6 @@ function attachmentInput(attachments:PreparedAttachment[], request?:ModelRequest
 }
 
 const TURN_INPUT_BYTES = 23 * 1024 * 1024;
-const RECENT_IMAGE_LIMIT = 5;
 
 function restoreGeneratedImages(
   request: ModelRequest,
@@ -79,11 +79,9 @@ function restoreGeneratedImages(
   const readFile = request.readFile;
   if (!positions.length || !readFile) return;
   const files = new Map(request.files?.map(file => [file.id, file]));
-  let count = 0;
   // Newer results take priority. Insert backwards to preserve their turn order.
   for (const {index, ids} of positions.toReversed()) {
     for (const id of ids.toReversed()) {
-      if (count === RECENT_IMAGE_LIMIT) return;
       const file = files.get(id);
       if (!file || file.mime !== 'image/png') continue;
       const label: UserInput = {type:'text',text:`Image from the preceding assistant response: ${JSON.stringify(file.name)}`,text_elements:[]};
@@ -93,7 +91,6 @@ function restoreGeneratedImages(
       image.url += Buffer.from(readFile(id)).toString('base64');
       input.splice(index, 0, label, image);
       remainingBytes -= cost;
-      count++;
     }
   }
 }
@@ -354,7 +351,7 @@ export class CodexEngine implements ModelEngine {
       if(!state || !state.nativeId)throw resumeError();
       if(state.userId!==request.userId || state.topicId!==request.topicId)throw new Error('Dialog unavailable');
       if(state.status!=='completed'){
-        if(state.status!=='running' || !state.requestId || !state.turnId ||
+        if(state.status!=='running' || !state.requestId ||
           !await this.restoreStoppedThread(id,state.requestId,request))throw resumeError();
         state=await load();
         if(state.status!=='completed')throw resumeError();
@@ -370,7 +367,7 @@ export class CodexEngine implements ModelEngine {
     const exportsPending=new Set<Promise<void>>();
     let bridge:Awaited<ReturnType<typeof connectEnvironment>>|undefined;
     let reusable=false;
-    let workspace=new IsolatedWorkspace(request.files??[],request.workspace);
+    let workspace=new IsolatedWorkspace(request.workspace);
     const fileIds:string[]=[];
     let fileError:ResponseFileError|undefined;
     let interrupt: (() => void) | undefined;
@@ -388,7 +385,7 @@ export class CodexEngine implements ModelEngine {
       if (!state) await request.onThread(id);
       if (abort.signal.aborted) throw new Error('Request cancelled');
       await mkdir(dir,{recursive:true,mode:0o700});
-      if(this.pool)workspace=await this.pool.acquire(id,request.userId,request.files??[],request.workspace,abort.signal);
+      if(this.pool)workspace=await this.pool.acquire(id,request.userId,request.workspace,abort.signal);
       ({rpc}=await this.worker(dir,abort.signal,false,!!this.pool));const connection=rpc;
       if (abort.signal.aborted) throw new Error('Request cancelled');
       // Existing selections may still be usable after being hidden from the picker.
@@ -408,11 +405,14 @@ export class CodexEngine implements ModelEngine {
       }
       if (abort.signal.aborted) throw new Error('Request cancelled');
       const cwd=join(dir,'empty');
+      // Resume cannot replace persisted schemas. Only old checkpoints can lack export_files.
+      const selectionPath=state && !state.hasExportTool && this.pool ? '/work/.export-'+randomUUID()+'.json' : undefined;
       const developerInstructions=[
         'Use ordinary Markdown for Telegram, with descriptive public links instead of internal citation tokens.',
         'In this dialogue /work persists. Read-only /work/materials/index.json lists available uploads and results by name and path.',
         'For prepared entries only a JSON preview survives. Tell the user what remains if the original is missing.',
-        'Only export_files attaches selected files from /work. Local paths are not delivered. Native generated images are delivered automatically.',
+        'Use export_files to attach selected files from /work. Local paths are not delivered. Native generated images are delivered automatically.',
+        selectionPath ? `Only if export_files is absent, select files for this answer by writing {"files":[{"path":"/work/result.txt","name":"result.txt","mime":"text/plain"}]} with the actual results to ${selectionPath}. This path is valid for this turn only.` : '',
         'Earlier tool instructions are obsolete. If delivery is unavailable or partial, tell the user.',
         request.onStreamFile?'':'Cloud Telegram accepts files up to 50 MB each.',
       ].join(' ');
@@ -428,7 +428,7 @@ export class CodexEngine implements ModelEngine {
         type:'message',role:'developer',content:[{type:'input_text',text:developerInstructions}],
       }]}).catch(()=>{throw resumeError();});
       const checkpoint:ThreadCheckpoint = {userId:request.userId,topicId:request.topicId,nativeId,
-        status:'running',requestId:request.requestId,previousTurnId:state?.turnId};
+        hasExportTool:!state || !!state.hasExportTool,status:'running',requestId:request.requestId,previousTurnId:state?.turnId};
       if(abort.signal.aborted)throw new Error('Request cancelled');
       const events:any[]=[];let turnId:string|undefined;const items=new Map<string,string>();
       const streamedItems = new Set<string>();
@@ -436,7 +436,6 @@ export class CodexEngine implements ModelEngine {
         if (abort.signal.aborted) return;
         try { request.onProgress?.(progress); } catch { /* The preview is independent of Codex. */ }
       };
-      const images:GeneratedImage[]=[];
       const nativeImages=new Map<string,GeneratedImage|undefined>();let nativeError:ImageGenerationError|undefined;
       const calls=new Set<string>();let exporting=false;
       let finish:(x:any)=>void=()=>{},fail:(e:Error)=>void=()=>{};
@@ -451,6 +450,26 @@ export class CodexEngine implements ModelEngine {
         void connection.request('turn/interrupt', {threadId: nativeId, turnId}, 3500).catch(() => {});
       };
       connection.onClose=()=>fail(new Error('Codex unavailable'));
+      const exportSelected=async(args:any)=>{
+        if(!Array.isArray(args?.files)||!args.files.length||Object.keys(args).length!==1)throw new ResponseFileError('Укажите файлы для отправки.');
+        report({kind:'stage',stage:'documents'});
+        const saved=[];const failed=[];
+        for(const item of args.files){
+          if(abort.signal.aborted)throw new Error('Cancelled');
+          try {
+            if(!item||typeof item.path!=='string'||typeof item.name!=='string'||typeof item.mime!=='string'||(!request.onFile&&!request.onStreamFile))throw new ResponseFileError('Не удалось сохранить файл ответа.');
+            const stored=request.onStreamFile
+              ? await request.onStreamFile({name:item.name,mime:item.mime,chunks:workspace.exportStream(item.path,abort.signal)})
+              : await request.onFile!(await workspace.export(item.path,item.name,item.mime,abort.signal));
+            fileIds.push(stored.id);saved.push(stored);
+          } catch(error) {
+            if(abort.signal.aborted)throw error;
+            const notice=error instanceof ResponseFileError?error:new ResponseFileError('Не удалось сохранить один из файлов ответа.');
+            fileError??=notice;failed.push({name:typeof item?.name==='string'?item.name:'document',error:notice.message});
+          }
+        }
+        return {saved,failed};
+      };
       const handleTool=async(f:any)=>{
         const p=f.params;
         if(f.method!=='item/tool/call'||p?.threadId!==nativeId||p.turnId!==turnId||(p.namespace!==undefined&&p.namespace!==null)||typeof p.callId!=='string'||calls.has(p.callId)||exporting||abort.signal.aborted){
@@ -460,30 +479,14 @@ export class CodexEngine implements ModelEngine {
         if(p.tool!=='export_files'){
           // Old schemas survive resume. Never interpret their arguments, even nested JSON.
           connection.send({id:f.id,result:{success:false,contentItems:[{
-            type:'inputText',text:'This tool is retired. Use the native environment in /work. Only export_files delivers files.',
+            type:'inputText',text:'This tool is retired. Use the native environment in /work. Follow the current delivery instructions.',
           }]}});
           return;
         }
         exporting=true;
         try{
-          const args=p.arguments;
-          if(!Array.isArray(args?.files)||!args.files.length||Object.keys(args).length!==1)throw new ResponseFileError('Укажите файлы для отправки.');
-          report({kind:'stage',stage:'documents'});
-          const saved=[];const failed=[];
-          for(const item of args.files){
-            if(abort.signal.aborted)throw new Error('Cancelled');
-            try {
-              if(!item||typeof item.path!=='string'||typeof item.name!=='string'||typeof item.mime!=='string'||(!request.onFile&&!request.onStreamFile))throw new ResponseFileError('Не удалось сохранить файл ответа.');
-              const stored=request.onStreamFile
-                ? await request.onStreamFile({name:item.name,mime:item.mime,chunks:workspace.exportStream(item.path,abort.signal)})
-                : await request.onFile!(await workspace.export(item.path,item.name,item.mime,abort.signal));
-              fileIds.push(stored.id);saved.push(stored);
-            } catch(error) {
-              if(abort.signal.aborted)throw error;
-              const notice=error instanceof ResponseFileError?error:new ResponseFileError('Не удалось сохранить один из файлов ответа.');
-              fileError??=notice;failed.push({name:typeof item?.name==='string'?item.name:'document',error:notice.message});
-            }
-          }
+          checkpoint.hasExportTool=true;
+          const {saved,failed}=await exportSelected(p.arguments);
           if(connection.alive&&!abort.signal.aborted)connection.send({id:f.id,result:{contentItems:[{type:'inputText',text:JSON.stringify({saved,failed})}],success:!failed.length}});
         }catch(error){
           fileError??=error instanceof ResponseFileError?error:new ResponseFileError('Не удалось завершить работу с файлами. Готовая часть сохранена.');
@@ -578,13 +581,22 @@ export class CodexEngine implements ModelEngine {
       const turn=await completed;
       await Promise.allSettled(exportsPending);
       if(abort.signal.aborted)throw new Error('Request cancelled');
+      if(selectionPath && !checkpoint.hasExportTool && turn.status==='completed'){
+        try {
+          const selection=await workspace.readSelection(selectionPath,abort.signal);
+          if(selection!==undefined)await exportSelected(selection);
+        } catch {
+          abort.signal.throwIfAborted();
+          fileError??=new ResponseFileError('Не удалось отправить выбранные файлы. Проверьте список и пути в рабочей папке.');
+        }
+      }
       let answer=[...items.values()].join('\n\n').trim()||(fileIds.length?'Файлы готовы.':nativeImages.size?'Изображения готовы.':'');if(!answer)throw new Error('Codex returned an empty answer');
       if(fileError)answer+='\n\n'+fileError.message;
       if(nativeError)answer+='\n\nГотова только часть изображений. '+nativeError.message;
       // A failed turn may have usable images, but must not be resumed as a
       // completed conversation. Restore the last accepted turn before resuming.
       if(turn.status==='completed')await this.save(dir,{...checkpoint,turnId,status:'completed'});
-      images.push(...[...nativeImages.values()].filter((image):image is GeneratedImage=>!!image).map((image,index)=>({...image,name:`generated-image-${index+1}.png`})));
+      const images=[...nativeImages.values()].filter((image):image is GeneratedImage=>!!image).map((image,index)=>({...image,name:`generated-image-${index+1}.png`}));
       const incomplete = turn.status !== 'completed' || Boolean(fileError || nativeError);
       reusable=!incomplete && rpc.alive;
       return {text:answer,threadId:id,images,fileIds,...(incomplete ? {incomplete:true} : {})};
@@ -623,7 +635,8 @@ export class CodexEngine implements ModelEngine {
       rpc = worker.rpc;
       const scope = {permissions:'bot',approvalPolicy:'never',cwd:worker.cwd,runtimeWorkspaceRoots:[worker.cwd]};
       const options = {...scope, threadId: state.nativeId, excludeTurns: true};
-      await rpc.request('thread/resume', options, 5000);
+      const resumed=await rpc.request('thread/resume', options, 5000);
+      if(resumed.thread?.id!==state.nativeId)return false;
       let turnId = state.turnId;
       let previous = state.previousTurnId;
       if (!turnId || !previous) {
@@ -648,7 +661,7 @@ export class CodexEngine implements ModelEngine {
         }
       }
       await this.save(dir,{userId:address.userId,topicId:address.topicId,nativeId,status:'completed',
-        ...(previous ? {turnId:previous} : {})});
+        hasExportTool:state.hasExportTool,...(previous ? {turnId:previous} : {})});
       return true;
     } catch { return false; }
     finally { if (rpc) { rpc.stop(); this.workers.delete(rpc); } }

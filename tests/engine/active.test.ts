@@ -30,6 +30,11 @@ test('real app-server resumes only inside Docker with synthetic credentials',{sk
     schemas=data.tools.map((tool:any)=>tool.name);
     history=JSON.stringify(data.input);
     let result=data.input.find((x:any)=>x.type==='function_call_output' && x.call_id===pending);
+    if(mode==='manifest' && !result){
+      const path=history.match(/\/work\/\.export-[a-f0-9-]+\.json/g)?.at(-1);
+      const selection={files:[{path:'/work/chosen.txt',name:'chosen.txt',mime:'text/plain'}]};
+      extra=path ? `echo chosen > chosen.txt; echo draft > draft.txt; echo '${JSON.stringify(selection)}' > ${path};` : '';
+    }
     const obsolete=mode==='obsolete' && !result;
     if(mode==='obsolete' && result){
       denied=JSON.stringify(result.output);
@@ -72,7 +77,9 @@ test('real app-server resumes only inside Docker with synthetic credentials',{sk
     inputSchema:{type:'object',properties:{code:{type:'string'}},additionalProperties:false}}));
   const command=join(root,'wrapper');
   writeFileSync(command,`#!/bin/bash
-if [[ -f "${root}/seed" ]]; then
+if [[ -f "${root}/oldest" ]]; then
+  exec < <(sed -u 's/"dynamicTools":\\[.*\\]}/"dynamicTools":[${JSON.stringify(tools[0])}]}/')
+elif [[ -f "${root}/seed" ]]; then
   exec < <(sed -u 's/"dynamicTools":\\[/"dynamicTools":[${JSON.stringify(tools).slice(1,-1)},/')
 fi
 exec "${binary}" "$@" -c 'model_provider="fixture"' -c 'model_providers.fixture={name="Fixture",base_url="http://127.0.0.1:${port}/v1",wire_api="responses"}'
@@ -183,6 +190,27 @@ PYTHON
     const last=readFileSync(join(work,'result'),'utf8').trim().split('\n').at(-1)!;
     assert.ok(!running(last));
     await engine.deleteThread(first.threadId);
+
+    // Reproduce a checkpoint created before export_files was registered.
+    pending='';mode='normal';
+    writeFileSync(join(root,'oldest'),'');
+    const oldest=await engine.run(request);
+    rmSync(join(root,'oldest'));
+    const path=join(root,'codex','dialogs',oldest.threadId,'state.json');
+    const state=JSON.parse(readFileSync(path,'utf8'));
+    delete state.hasExportTool;
+    writeFileSync(path,JSON.stringify(state));
+    pending='';mode='manifest';
+    const sent:string[]=[];
+    const legacyAnswer=await engine.run({...request,threadId:oldest.threadId,onFile:async file=>{
+      sent.push(Buffer.from(file.bytes).toString());
+      return {id:file.name,name:file.name,mime:file.mime,size:file.bytes.length};
+    }});
+    assert.ok(schemas.includes('isolated_compute') && !schemas.includes('export_files'));
+    assert.equal(legacyAnswer.threadId,oldest.threadId);
+    assert.deepEqual(sent,['chosen\n']);
+    assert.deepEqual(legacyAnswer.fileIds,['chosen.txt']);
+    await engine.deleteThread(oldest.threadId);
   } finally {
     await engine.close();
     server.close();

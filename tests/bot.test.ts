@@ -1132,6 +1132,10 @@ test("resuming an existing topic keeps prepared scans and retries an already sav
   assert.equal(downloads, 0);
   assert.equal(request.attachments[0].originalFileId, pending.id);
   assert.deepEqual(retired, []);
+  const preview=request.files.find((file:any)=>file.name===attachment.name);
+  assert.equal(preview.prepared,true);
+  assert.deepEqual(JSON.parse(Buffer.from(request.readFile(preview.id)).toString()),attachment);
+  assert.throws(()=>f.store.readFile({userId:2,topicId:11},preview.id),/недоступен/);
   assert.deepEqual(f.store.get(address).history[0]?.attachments,[attachment]);
 });
 
@@ -2333,7 +2337,7 @@ test("a stopped variant of a task with compacted history keeps the active answer
     assert.equal(request.summary, "Remember the old notes");
     assert.equal(request.history[0].text,"remember old notes");
     assert.equal(request.attachments[0].name, "new.txt");
-    assert.deepEqual(request.files.map(({name}: {name: string}) => name), ["new.txt"]);
+    assert.deepEqual(request.files.map(({name}: {name: string}) => name).sort(), ["new.txt","old.txt"]);
   }
   assert.equal(f.sent.at(-1)!.text, "answer 3");
 });

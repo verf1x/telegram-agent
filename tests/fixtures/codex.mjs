@@ -53,7 +53,11 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
   writeFileSync(memory,readFileSync(stoppedMemory));
   send({id:x.id,result:{thread:{id:x.method==='thread/fork'?'native-fork':x.params.threadId}}});
  }
+ else if(x.method==='thread/turns/list')send({id:x.id,result:{data:[{id:'turn-1'}]}});
  else if(x.method==='turn/start'){
+  if(x.params.input[0].text==='reject-start'){
+   send({id:x.id,error:{code:-32603,message:'PRIVATE'}});return;
+  }
   const text=x.params.input[0].text;
   if(text==='stream:stop' || text==='stream:stop-legacy'){
    writeFileSync(stoppedMemory,readFileSync(memory));

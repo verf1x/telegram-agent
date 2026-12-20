@@ -1,7 +1,7 @@
 import {createHash} from 'node:crypto';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
-import type {DialogueFile,ModelRequest} from '../contracts.ts';
+import type {ModelRequest} from '../contracts.ts';
 import {IsolatedWorkspace} from './workspace.ts';
 
 const docker=promisify(execFile);
@@ -32,7 +32,7 @@ export class ActiveWorkspaces {
     }
   }
 
-  async acquire(id:string,user:number,files:DialogueFile[],mounts:ModelRequest['workspace'],signal:AbortSignal){
+  async acquire(id:string,user:number,mounts:ModelRequest['workspace'],signal:AbortSignal){
     // A replacement thread may use the same persistent work directory.
     // Wait for uncertain removals before any new bind mount.
     await Promise.all([...this.entries].filter(([,e])=>e.failed).map(([key])=>this.drop(key)));
@@ -55,7 +55,7 @@ export class ActiveWorkspaces {
         await this.drop(id);
       }
       if(this.stopped || signal.aborted)throw new Error('Workspace unavailable');
-      const box=new IsolatedWorkspace(files,()=>dirs,{binary:this.binary,label:this.label});
+      const box=new IsolatedWorkspace(()=>dirs,{binary:this.binary,label:this.label});
       this.entries.set(id,{box,user,...dirs});
       await box.open(signal);
       return box;

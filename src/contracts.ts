@@ -182,7 +182,7 @@ export interface ModelSelection {
   effort: string;
 }
 
-/** Completed conversation only; used to rebuild a thread after interrupted work. */
+/** Completed conversation only; used for explicit variants and legacy imports. */
 export interface ConversationMessage {
   role: "user" | "assistant";
   text: string;

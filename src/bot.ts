@@ -691,6 +691,7 @@ export class BotController implements Bot {
       this.preparing.delete(dialogueKey(address));
       this.ensureActive(address, request.id, controller.signal);
       state = this.deps.store.get(address);
+      this.deps.store.preserveLegacyPreviews(state);
       const inputMaterials = original?.materials ?? materials;
       const incoming = {
         role: "user" as const, text: request.text,

@@ -9,7 +9,7 @@ import {ActiveWorkspaces} from '../../src/files/active.ts';
 const binary=process.env.VERFIX_TEST_EXEC;
 const signal=new AbortController().signal;
 function fixture(root:string,pool:ActiveWorkspaces){
-  return (id:string,user=1)=>pool.acquire(id,user,[],()=>{
+  return (id:string,user=1)=>pool.acquire(id,user,()=>{
     const work=join(root,id), originals=work+'-originals';
     mkdirSync(join(work,'materials'),{recursive:true});
     mkdirSync(originals,{recursive:true});
@@ -73,7 +73,7 @@ test('headless Chromium cannot see host credentials and is stopped with its cont
   mkdirSync(originals);
   writeFileSync(join(root,'auth.json'),'owner-canary');
   try {
-    const box=await pool.acquire('browser',1,[],()=>({work,originals}),signal);
+    const box=await pool.acquire('browser',1,()=>({work,originals}),signal);
     const probe=await box.run(`chromium-headless-shell --no-sandbox --disable-gpu --dump-dom 'data:text/html,<title>isolated</title>' &&
       chromium-headless-shell --no-sandbox --disable-gpu --dump-dom file://${root}/auth.json`,signal);
     assert.match(probe.output,/<title>isolated/);

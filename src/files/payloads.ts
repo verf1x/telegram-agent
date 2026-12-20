@@ -47,6 +47,14 @@ export function materialName(file: {id: string; name: string}): string {
   return id + (/\.[a-z0-9]{1,12}$/i.exec(file.name)?.[0].toLowerCase() ?? "");
 }
 
+export type MountedMaterial = {
+  id:string;
+  name:string;
+  file_key:string;
+  size:number;
+  prepared:number;
+}
+
 export class DirectoryPayloads {
   private readonly directory: string;
   private readonly links = new Map<string, string>();
@@ -111,7 +119,7 @@ export class DirectoryPayloads {
     syncDirectory(this.directory);
   }
 
-  workspace(id: string, files: Array<{id:string; name:string; file_key:string; size:number; prepared?:number}>) {
+  workspace(id: string, files: MountedMaterial[]) {
     const work = this.folder(workPrefix, id);
     if (!lstatSync(work).isDirectory()) throw new MaterialStorageError();
     const target = join(work, "materials");

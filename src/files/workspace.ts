@@ -3,9 +3,8 @@ import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
-import type {DialogueFile,GeneratedFile,ModelRequest} from '../contracts.ts';
+import type {GeneratedFile,ModelRequest} from '../contracts.ts';
 import {RESPONSE_FILE_LIMITS,ResponseFileError} from '../contracts.ts';
-import {materialName} from './payloads.ts';
 import {startEgress,startPublicTcp} from './egress.ts';
 
 const unavailable='Изолированная среда документов недоступна. Попросите владельца проверить Docker и образ verfix-files:1.';
@@ -17,10 +16,15 @@ fd=os.open('/work',os.O_RDONLY|os.O_DIRECTORY)
 try:
  for part in parts[2:-1]:
   next_fd=os.open(part,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=fd);os.close(fd);fd=next_fd
- file=os.open(parts[-1],os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
+ try:
+  file=os.open(parts[-1],os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
+ except FileNotFoundError:
+  if sys.argv[2:]==['selection']: sys.exit(3)
+  raise
  try:
   info=os.fstat(file)
   if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1: raise RuntimeError('File denied')
+  if sys.argv[2:]==['selection']: os.unlink(parts[-1],dir_fd=fd)
   size=0
   while True:
    data=os.read(file,65536)
@@ -54,14 +58,12 @@ export class IsolatedWorkspace {
   }
   private ready?:Promise<void>;
   private closed=false;
-  readonly materials:Array<DialogueFile & {path?:string}>;
   private readonly mounts:ModelRequest['workspace'];
   private native:{binary:string;label:string}|undefined;
   private baseline='';
   get container(){return this.name;}
-  constructor(files:DialogueFile[],mounts?:ModelRequest['workspace'],native?:{binary:string;label:string}) {
+  constructor(mounts?:ModelRequest['workspace'],native?:{binary:string;label:string}) {
     this.native=native;
-    this.materials=files.map(file=>file.prepared?file:{...file,path:'/work/materials/'+materialName(file)});
     this.mounts=mounts;
   }
   private async docker(args:string[],signal:AbortSignal|undefined,maxBytes=131072,input?:Uint8Array):Promise<{code:number;bytes:Buffer}> {
@@ -128,6 +130,15 @@ export class IsolatedWorkspace {
     await this.ensure(signal);
     const result=await this.docker(['exec','-i',this.name,'timeout','--signal=KILL','120','/bin/bash','-c','exec 2>&1\n'+command+'\n'],signal,131072);
     return {code:result.code,output:result.bytes.toString('utf8')};
+  }
+  // A pre-export thread can name its selection once. Never open a workspace path on the host.
+  async readSelection(path:string,signal:AbortSignal):Promise<unknown>{
+    if(!/^\/work\/\.export-[a-f0-9-]{36}\.json$/.test(path))throw new Error('Invalid selection');
+    await this.ensure(signal);
+    const result=await this.docker(['exec',this.name,'/usr/local/bin/python','-I','-c',exporter,path,'selection'],signal,24*1024*1024);
+    if(result.code===3)return undefined;
+    if(result.code!==0)throw new ResponseFileError('Не удалось прочитать список файлов для отправки.');
+    return JSON.parse(result.bytes.toString('utf8'));
   }
   async *exportStream(path:string,signal:AbortSignal):AsyncGenerator<Buffer> {
     if(typeof path!=='string'||path.length>4096||!path.startsWith('/work/')||path.split('/').some(part=>part==='.'||part==='..'))throw new ResponseFileError('Выдавать можно только файлы из /work текущего задания.');

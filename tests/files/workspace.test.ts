@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import {IsolatedWorkspace} from '../../src/files/workspace.ts';
 
 test('workspace creates an arbitrary file and refuses host paths and symlinks', {skip: !process.env.VERFIX_TEST_FILES}, async()=>{
- const workspace=new IsolatedWorkspace([]);
+ const workspace=new IsolatedWorkspace();
  try {
   await workspace.run("printf 'a,b\\n1,2\\n' > result.csv; ln -s /etc/passwd secret",new AbortController().signal);
   const file=await workspace.export('/work/result.csv','Отчёт.csv','text/csv',new AbortController().signal);
@@ -24,18 +24,19 @@ test('uploaded source material is readable in production umask and isolated from
  const root=mkdtempSync(join(tmpdir(),'mounts-'));
  const work=join(root,'work'), originals=join(root,'originals');
  mkdirSync(work);mkdirSync(join(work,'materials'));mkdirSync(originals);writeFileSync(join(originals,id+'.txt'),'source');
- const one=new IsolatedWorkspace([{id,name:'source.txt',mime:'text/plain',size:6}],()=>({work,originals}));
- const two=new IsolatedWorkspace([]);
+ const one=new IsolatedWorkspace(()=>({work,originals}));
+ const two=new IsolatedWorkspace();
  try {
-  const result=await one.run('cat '+one.materials[0]!.path,new AbortController().signal);
+  const path='/work/materials/'+id+'.txt';
+  const result=await one.run('cat '+path,new AbortController().signal);
   assert.equal(result.output,'source');assert.equal(result.code,0);
-  const absent=await two.run('test ! -e '+one.materials[0]!.path,new AbortController().signal);
+  const absent=await two.run('test ! -e '+path,new AbortController().signal);
   assert.equal(absent.code,0);
  } finally {await one.close();await two.close();process.umask(previous);rmSync(root,{recursive:true,force:true});}
 });
 
 test('document workspace installs libraries via public internet but cannot use direct host networking',{skip:!process.env.VERFIX_TEST_FILES},async()=>{
- const workspace=new IsolatedWorkspace([]);const signal=new AbortController().signal;
+ const workspace=new IsolatedWorkspace();const signal=new AbortController().signal;
  try {
   const installed=await workspace.run('python -m pip install --disable-pip-version-check --no-cache-dir --target /work/packages six==1.17.0 && python -c "import six; print(six.__version__)"',signal);
   assert.equal(installed.code,0,installed.output);assert.match(installed.output,/1\.17\.0/);
@@ -48,7 +49,7 @@ test('document workspace installs libraries via public internet but cannot use d
 });
 
 test('streamed export reads a 51 MiB selection and refuses symlinks',{skip:!process.env.VERFIX_TEST_FILES},async t=>{
-  const workspace=new IsolatedWorkspace([]);
+  const workspace=new IsolatedWorkspace();
   t.after(()=>workspace.close());
   const signal=new AbortController().signal;
   assert.equal((await workspace.run('truncate -s 51M large; ln -s large link',signal)).code,0);
@@ -61,4 +62,16 @@ test('streamed export reads a 51 MiB selection and refuses symlinks',{skip:!proc
   await assert.rejects(async()=>{
     for await(const _ of workspace.exportStream('/work/link',signal)) assert.fail();
   },/ссылк/);
+});
+
+test('legacy selection is one-use and never follows links',{skip:!process.env.VERFIX_TEST_FILES},async t=>{
+  const box=new IsolatedWorkspace();
+  t.after(()=>box.close());
+  const signal=new AbortController().signal;
+  const path='/work/.export-11111111-1111-4111-8111-111111111111.json';
+  await box.run(`echo '{"files":[]}' > ${path}`,signal);
+  assert.deepEqual(await box.readSelection(path,signal),{files:[]});
+  assert.equal(await box.readSelection(path,signal),undefined);
+  await box.run(`ln -s /etc/passwd ${path}`,signal);
+  await assert.rejects(box.readSelection(path,signal),/список файлов/);
 });

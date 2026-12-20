@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { StatementSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import { DirectoryPayloads, isUnavailablePayload, MaterialStorageError, workPrefix } from "./files/payloads.ts";
+import { type MountedMaterial, DirectoryPayloads, isUnavailablePayload, MaterialStorageError, workPrefix } from "./files/payloads.ts";
 import type {
   AttachmentRef,
   PreparedAttachment,
@@ -509,7 +509,21 @@ export class SqliteStore {
       .run(state.userId, state.topicId ?? 0, JSON.stringify(state), ...dialogueMetadata(state));
     this.notifyWork();
   }
-  putCompacted(state: DialogueState, archived: Array<{id:string; name:string; attachment:PreparedAttachment}>): void {
+  // Before file IDs, prepared text and scans existed only inside the transcript.
+  preserveLegacyPreviews(state: DialogueState): void {
+    const previews = [];
+    for (const message of state.history) {
+      if (message.materials?.length || !message.attachments?.length) continue;
+      for (const attachment of message.attachments) {
+        if (attachment.originalFileId) continue;
+        const ref = {id:randomUUID(), name:attachment.name};
+        (message.materials ??= []).push(ref);
+        previews.push({...ref,attachment});
+      }
+    }
+    if (previews.length) this.saveLegacyPreviews(state, previews);
+  }
+  saveLegacyPreviews(state: DialogueState, archived: Array<{id:string; name:string; attachment:PreparedAttachment}>): void {
     this.fileTransaction(state, write => {
       for (const {id, name, attachment} of archived) {
         const bytes = Buffer.from(JSON.stringify(attachment));
@@ -584,7 +598,7 @@ export class SqliteStore {
     const ids = new Set(visible.map(file => file.id));
     const files = (this.db.prepare(`SELECT id,name,size,file_key,prepared FROM dialogue_files
       WHERE user_id=? AND topic_id=?`).all(userId, topicId) as
-      Array<{id:string; name:string; size:number; file_key:string; prepared:number}>).filter(file => ids.has(file.id));
+      MountedMaterial[]).filter(file => ids.has(file.id));
     if (ids.size !== files.length) throw new StoredFileUnavailableError();
     const row = this.db.prepare("SELECT id FROM workspaces WHERE user_id=? AND topic_id=?")
       .get(userId, topicId) as {id:string} | undefined;
