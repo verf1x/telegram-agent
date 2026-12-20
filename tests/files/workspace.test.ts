@@ -46,3 +46,19 @@ test('document workspace installs libraries via public internet but cannot use d
   await assert.rejects(workspace.export('/work/second','second','text/plain',signal));
  } finally {await workspace.close();}
 });
+
+test('streamed export reads a 51 MiB selection and refuses symlinks',{skip:!process.env.VERFIX_TEST_FILES},async t=>{
+  const workspace=new IsolatedWorkspace([]);
+  t.after(()=>workspace.close());
+  const signal=new AbortController().signal;
+  assert.equal((await workspace.run('truncate -s 51M large; ln -s large link',signal)).code,0);
+  let size=0;
+  for await (const chunk of workspace.exportStream('/work/large',signal)) {
+    assert.ok(chunk.length<1024*1024);
+    size+=chunk.length;
+  }
+  assert.equal(size,51*1024*1024);
+  await assert.rejects(async()=>{
+    for await(const _ of workspace.exportStream('/work/link',signal)) assert.fail();
+  },/ссылк/);
+});

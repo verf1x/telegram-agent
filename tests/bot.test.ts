@@ -2849,3 +2849,55 @@ test("a restarted bot clears work on /new and confirmed /delete only", async t =
   assert.equal(existsSync(paths[3]!), false);
   assert.equal(readFileSync(join(paths[1]!, "draft"), "utf8"), "other");
 });
+
+test("local Telegram keeps complete originals across interruption and retries only the missing file",async t=>{
+  const f = fixture(t,undefined,openLocalStore);
+  f.writeConfig(f.configText("2","TELEGRAM_LOCAL_URL=http://127.0.0.1:8081\nTELEGRAM_FILES_DIR=/tmp/telegram"));
+  const calls:string[] = [];
+  const block = Buffer.alloc(1024*1024,23);
+  f.telegram.downloadStream = async function*(id) {
+    calls.push(id);
+    if(id==="second") {
+      yield Buffer.from("ok");
+      if(calls.length===2) throw new AttachmentError("Загрузка прервана.");
+      yield Buffer.from("ok");
+    } else for(let i=0;i<51;i++) yield block;
+  };
+  const first = fileUpdate(f.update(2,""),"first");
+  first.message!.document!.file_size = 51*block.length;
+  await f.bot.handleUpdate(first);
+  await f.bot.handleUpdate(fileUpdate(f.update(2,""),"second","compare"));
+  await f.bot.drain();
+  assert.match(f.sent.at(-1)!.text,/Загрузка прервана.*\/retry/);
+  const address = {userId:2,topicId:10};
+  assert.deepEqual(f.store.listFiles(address).map(x=>x.size),[51*block.length]);
+  assert.equal(f.requests.length,0);
+  await f.reopen();
+  await f.bot.handleUpdate(f.update(2,"/retry"));
+  await f.bot.drain();
+  assert.deepEqual(calls,["first","second","second"]);
+  assert.equal(f.requests[0].files.length,2);
+  assert.equal(f.requests[0].attachments[0].originalFileId,f.store.listFiles(address).find(x=>x.name==="first")!.id);
+});
+
+test("local file delivery reports Telegram rejection and keeps the selected result",async t=>{
+  const f = fixture(t,undefined,openLocalStore);
+  f.writeConfig(f.configText("2","TELEGRAM_LOCAL_URL=http://127.0.0.1:8081\nTELEGRAM_FILES_DIR=/tmp/telegram"));
+  f.engine.run = async r=>{
+    await r.onThread("thread");
+    await r.onStreamFile!({name:"result.bin",mime:"application/octet-stream",chunks:(async function*(){
+      const block=Buffer.alloc(1024*1024,23);
+      for(let i=0;i<51;i++) yield block;
+    })()});
+    return {text:"ready",threadId:"thread",images:[]};
+  };
+  f.telegram.sendStoredFile = async (_,file)=>{
+    assert.equal(file.blob.size,51*1024*1024);
+    throw new TelegramError(413,"secret");
+  };
+  await f.bot.handleUpdate(f.update(2,"export"));
+  await f.bot.drain();
+  assert.match(f.sent.at(-1)!.text,/413.*сохранён/);
+  await f.reopen();
+  assert.equal(f.store.listFiles({userId:2,topicId:10})[0]?.size,51*1024*1024);
+});

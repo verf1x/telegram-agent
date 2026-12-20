@@ -76,7 +76,7 @@ async function main(): Promise<void> {
     store = openLocalStore(database);
     await chmod(database,0o600);
     engine = new CodexEngine({runtimeDir:initial.runtimeDir});
-    const telegram = new TelegramApi(initial.botToken);
+    const telegram = new TelegramApi(initial.botToken,initial.localTelegram);
     await telegram.requireTopics(stop.signal);
     const attachments = new SandboxedAttachmentReader();
     bot = createBot({config,store,engine,telegram,attachments});

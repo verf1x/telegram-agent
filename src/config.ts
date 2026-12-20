@@ -1,3 +1,4 @@
+import { localTelegram } from "./telegram/local.ts";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { DEFAULT_MODEL_SELECTION } from "./contracts.ts";
@@ -69,6 +70,8 @@ export class FileConfigSource implements ConfigSource {
         return Number(x);
       });
     const config: BotConfig = {
+      ...(env.TELEGRAM_LOCAL_URL !== undefined || env.TELEGRAM_FILES_DIR !== undefined
+        ? {localTelegram: localTelegram(env.TELEGRAM_LOCAL_URL ?? "",env.TELEGRAM_FILES_DIR ?? "")} : {}),
       botToken: env.TELEGRAM_BOT_TOKEN!,
       ownerId: positive("OWNER_TELEGRAM_ID"),
       allowedUserIds: [...new Set(allowed)],
