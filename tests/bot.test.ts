@@ -2908,3 +2908,103 @@ test("dialogue queue recovers a committed stop and never polls a paused topic", 
   await f.bot.drain();
   assert.equal(f.requests.length,1);
 });
+
+test("dialogue queue keeps consecutive captioned albums and text as separate tasks", async t => {
+  const f = fixture(t);
+  f.telegram.downloadFile = async id => Buffer.from(id);
+  await f.bot.handleUpdate(fileUpdate(f.update(2,""),"one","first","a"));
+  await f.bot.handleUpdate(fileUpdate(f.update(2,""),"two","second","b"));
+  await f.bot.handleUpdate(f.update(2,"third"));
+  await f.bot.drain();
+  assert.deepEqual(f.requests.map(r => [r.text,r.attachments?.[0]?.name]),[
+    ["first","one"],["second","two"],["third",undefined],
+  ]);
+});
+
+test("status restores recovery buttons without losing owner diagnostics", async t => {
+  const f = fixture(t);
+  f.store.put({userId:1,topicId:10,history:[],request:{id:"owner",started:1,text:"unknown"}});
+  await f.reopen();
+  const skip = queueButton(f,"Пропустить");
+  f.sent.length = 0;
+  await f.bot.handleUpdate(f.update(1,"/status"));
+  await f.bot.drain();
+  assert.equal(queueButton(f,"Пропустить"),skip);
+  assert.match(f.sent.at(-1)!.text,/Codex: доступен/);
+});
+
+test("revoking access during recovery delivery invalidates both choices even after access returns", async t => {
+  const f = fixture(t);
+  const send = f.telegram.sendPart;
+  const sending = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  f.telegram.sendPart = async (...args) => {
+    await send(...args);
+    sending.resolve();
+    await gate.promise;
+    return 1;
+  };
+  f.store.put({userId:2,topicId:10,history:[],request:{id:"old",started:1,text:"unknown"}});
+  await f.bot.recover();
+  await sending.promise;
+  const retry = queueButton(f,"Повторить");
+  f.writeConfig(f.configText(""));
+  await new Promise(resolve => setImmediate(resolve));
+  gate.resolve();
+  await f.bot.drain();
+  f.writeConfig(f.configText());
+  await f.bot.handleUpdate(repeatPress(f,retry));
+  await f.reopen();
+  await f.bot.handleUpdate(f.update(2,"fresh"));
+  await f.bot.drain();
+  assert.deepEqual(f.requests.map(r => r.text),["fresh"]);
+});
+
+test("failed recovery prompt does not consume the only processing slot", async t => {
+  const f = fixture(t);
+  f.writeConfig(f.configText("2","MAX_CONCURRENT_REQUESTS=1"));
+  const send = f.telegram.sendPart;
+  f.telegram.sendPart = async (...args) => {
+    if (args[2]?.message_thread_id === 10) throw new Error("offline");
+    return send(...args);
+  };
+  f.store.put({userId:2,topicId:10,history:[],request:{id:"old",started:1,text:"unknown"}});
+  await f.reopen();
+  const other = f.update(2,"unrelated");
+  other.message!.message_thread_id = 11;
+  await f.bot.handleUpdate(other);
+  await f.bot.drain();
+  assert.deepEqual(f.requests.map(r => r.text),["unrelated"]);
+});
+
+test("a lost queue notice is restored on restart and status can cancel the waiting task", async t => {
+  const f = fixture(t);
+  const send = f.telegram.sendText;
+  f.telegram.sendText = async () => { throw new Error("offline"); };
+  f.engine.run = async () => new Promise(() => {});
+  await f.bot.handleUpdate(f.update(2,"active"));
+  await f.bot.handleUpdate(f.update(2,"saved"));
+  f.telegram.sendText = send;
+  await f.reopen();
+  const cancel = queueButton(f,"Отменить");
+  f.sent.length = 0;
+  await f.bot.handleUpdate(f.update(2,"/status"));
+  await f.bot.drain();
+  assert.equal(queueButton(f,"Отменить"), cancel);
+  await f.bot.handleUpdate(repeatPress(f,cancel));
+  assert.equal(f.store.get(2,10).queue, undefined);
+});
+
+test("revoked preparation cannot block the next grant or resurrect a deleted topic", async t => {
+  const f = fixture(t);
+  f.store.put({userId:2,topicId:10,history:[],request:{id:"old",started:1,text:"old",phase:"preparing",revoked:true}});
+  await f.reopen();
+  await f.bot.handleUpdate(f.update(2,"fresh"));
+  await f.bot.drain();
+  assert.deepEqual(f.requests.map(r => r.text),["fresh"]);
+  await f.bot.handleUpdate(f.update(2,"/delete"));
+  await f.bot.handleUpdate(repeatPress(f,f.sent.at(-1)!.options.reply_markup.inline_keyboard[0][0].callback_data));
+  await f.bot.drain();
+  await f.bot.handleUpdate(repeatPress(f,"queue:skip:old"));
+  assert.equal(f.store.findDialogue({userId:2,topicId:10}),undefined);
+});

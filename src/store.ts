@@ -28,6 +28,7 @@ export interface AttachmentTask {
 }
 
 export interface QueuedTask extends AttachmentTask {
+  noticePending?: true;
   id: string;
   sources: TaskSource[];
 }
@@ -59,6 +60,7 @@ export interface DialogueState extends DialogueAddress {
     captions?: string[]; // Legacy pending snapshots.
     readyAt?: number;
     awaitingTask?: boolean;
+    albumId?: string;
     blockedAlbumId?: string;
     savedFiles?: Record<string,string>;
   };
@@ -181,7 +183,10 @@ export function dialogueOperations(state: DialogueState): DialogueOperation[] {
   if (state.deleting) operations.push({kind: "delete", dueAt: state.deleting.retryAt ?? 0});
   if (state.reset) operations.push({kind: "reset", dueAt: state.reset.retryAt ?? 0});
   if (state.delivery) operations.push({kind: "delivery", dueAt: state.delivery.retryAt ?? 0});
-  if (!operations.length && (state.request ? state.request.phase === "preparing" && !state.request.revoked && !state.request.stopped : state.queue?.length))
+  const ready = state.request
+    ? state.request.phase === "preparing" && !state.request.revoked && !state.request.stopped
+    : state.queue?.length;
+  if (!operations.length && ready)
     operations.push({kind: "queue", dueAt: 0});
   return operations;
 }
@@ -193,8 +198,9 @@ function dialogueMetadata(state: DialogueState) {
     const at = preview?.retryAt ?? 0;
     previewDue = previewDue === null ? at : Math.min(previewDue, at);
   }
-  return [state.username ?? null, Number(Boolean((state.request && state.request.phase !== "unknown" && state.request.phase !== "preparing") || operations.some(op => op.kind !== "queue"))),
-    Number(Boolean(state.pending || state.request || state.retiredThreadIds?.length)),
+  const running = state.request && state.request.phase !== "unknown" && state.request.phase !== "preparing";
+  return [state.username ?? null, Number(Boolean(running || operations.some(op => op.kind !== "queue"))),
+    Number(Boolean(state.pending || state.request || state.retiredThreadIds?.length || state.queue?.some(task => task.noticePending))),
     state.pending?.readyAt ?? null, Number(Boolean((state.request && !state.request.revoked) || state.delivery || state.queue?.length || state.pending?.readyAt || (state.pending && !state.pending.awaitingTask))),
     Number(Boolean(state.deleting?.error)), state.topicId && operations.length ? Math.min(...operations.map(op => op.dueAt)) : null,
     previewDue] as const;
