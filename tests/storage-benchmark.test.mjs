@@ -8,12 +8,20 @@ import { openLocalStore, SqliteStore } from "../src/store.ts";
 import { DatabaseSync } from "node:sqlite";
 import { DirectoryPayloads } from "../src/files/payloads.ts";
 
-function runWithFakeTelegram(root, outgoing = "", preload = "") {
+function runWithFakeTelegram(root, outgoing = "", preload = "", expectedDeliveries = 0) {
   const telegram = `${preload}
+// Polling and recovery run concurrently. Stop only after the last expected response settles.
+let remaining = ${expectedDeliveries};
+const delivered = Promise.withResolvers();
+function acknowledge(message_id) {
+  if (--remaining === 0) setImmediate(delivered.resolve);
+  return Response.json({ok:true,result:{message_id}});
+}
 globalThis.fetch = async (url, options) => {
     if (String(url).endsWith("/getMe")) return Response.json({ok:true,result:{
       has_topics_enabled:true,allows_users_to_create_topics:true}});
     if (String(url).endsWith("/getUpdates")) {
+      if (${expectedDeliveries}) await delivered.promise;
       process.emit("SIGTERM");
       return Response.json({ok:true,result:[]});
     }
@@ -105,9 +113,9 @@ test("the local store moves existing BLOBs to the directory without changing the
     if (String(url).endsWith("/sendDocument") && options.body.get("message_thread_id") === "10" &&
         await options.body.get("document").text() === "existing bytes") {
       console.log("Migrated document delivered");
-      return Response.json({ok:true,result:{message_id:23}});
+      return acknowledge(23);
     }
-  `);
+  `, "", 1);
   assert.equal(boot.status, 0, boot.stderr);
   assert.match(boot.stdout, /Бот запущен/);
   assert.match(boot.stdout, /Migrated document delivered/);
@@ -234,19 +242,22 @@ test("missing materials leave the remaining deliveries available after startup",
     if (String(url).endsWith("/sendDocument") && options.body.get("message_thread_id") === "11" &&
         await options.body.get("document").text() === "intact bytes") {
       console.log("Other topic received its file");
-      return Response.json({ok:true,result:{message_id:20}});
+      return acknowledge(20);
     }
     if (String(url).endsWith("/sendMessage")) {
       const message = JSON.parse(options.body);
       console.log("Text in " + message.message_thread_id + ": " + message.text);
-      return Response.json({ok:true,result:{message_id:21}});
+      if (message.reply_markup) console.log(JSON.stringify(message.reply_markup));
+      return acknowledge(21);
     }
-  `);
+  `, "", 5);
   assert.equal(boot.status, 0, boot.stderr);
   assert.match(boot.stdout, /Other topic received its file/);
   assert.match(boot.stdout, /Text in 10: .*файл.*недоступен/);
   assert.match(boot.stdout, /Text in 10: remaining text/);
   assert.match(boot.stdout, /Text in 12: .*изображен.*недоступн/);
+  assert.match(boot.stdout, /queue:retry:interrupted/);
+  assert.match(boot.stdout, /queue:skip:interrupted/);
 
   const restarted = openLocalStore(path);
   try {
