@@ -57,7 +57,10 @@ test('real app-server resumes only inside Docker with synthetic credentials',{sk
     }
     const select=result && mode==='export' && !exported;
     if(select)exported=true;
-    const item=obsolete?{type:'function_call',name:'isolated_compute',call_id:pending=randomUUID(),
+    const item=mode==='view' && !result
+      ? {type:'function_call',name:'view_image',call_id:pending=randomUUID(),
+        arguments:JSON.stringify({path:'/work/detail.png'})}
+      : obsolete?{type:'function_call',name:'isolated_compute',call_id:pending=randomUUID(),
       arguments:JSON.stringify({code:JSON.stringify({command:'touch /work/obsolete'})})}:select?{type:'function_call',name:'export_files',call_id:pending=randomUUID(),
       arguments:JSON.stringify({files:[{path:'/work/edited.xlsx',name:'edited.xlsx',mime:'application/octet-stream'}]})}:result?{type:'message',role:'assistant',phase:'final_answer',content:[{type:'output_text',text:'OK'}]}:
       {type:'function_call',name:'exec_command',call_id:pending=randomUUID(),arguments:JSON.stringify({
@@ -128,6 +131,11 @@ END_SCRIPT
     assert.ok(existsSync(join(work,'edited.xlsx')) && existsSync(join(work,'detail.png')));
     for(const [i,path] of paths.entries())assert.deepEqual(readFileSync(join(originals,path)),bytes[i]);
     extra='';
+    pending='';mode='view';
+    await resume();
+    assert.ok(schemas.includes('view_image'));
+    assert.match(JSON.stringify(output),/data:image\/png;base64,/);
+    mode='normal';
     const names=readFileSync(join(work,'result'),'utf8').trim().split('\n');
     assert.equal(names.length,3);
     assert.equal(names[0],names[1]);
@@ -179,8 +187,15 @@ from openpyxl import load_workbook
 import matplotlib.pyplot as plt
 n = int(load_workbook('/work/materials/${paths[2]}').active['B2'].value[1:3]) + 2
 assert n == 42
+book = load_workbook('edited.xlsx')
+assert book.active['A1'].value == 'edited'
+book.active['A2'] = n
+book.save('edited.xlsx')
+sheet = load_workbook('edited.xlsx').active
+assert sheet['A2'].value == 42 and sheet['B2'].value == '=40+2'
 plt.plot([0, n])
 plt.savefig('chart.png')
+print('revision-verified')
 PYTHON
 `;mode='export';
     const selected:string[]=[];
@@ -191,6 +206,7 @@ PYTHON
     }});
     assert.ok(history.includes('OLD_MARKER'));
     assert.ok(history.includes('PASS'));
+    assert.ok(history.includes('revision-verified'));
     assert.ok(readFileSync(join(work,'chart.png')).length>1000);
     assert.deepEqual(selected,['edited.xlsx']);
     assert.deepEqual(answer.fileIds,['selected']);
