@@ -158,7 +158,7 @@ export interface GeneratedImage {
   mime: string;
 }
 
-export const DEFAULT_MODEL_SELECTION = { model: "gpt-6.2-sol", effort: "medium" } as const;
+export const DEFAULT_MODEL_SELECTION = { model: "gpt-6.2-sol", effort: "high" } as const;
 
 /** Only fixed, application-owned messages may be exposed to Telegram. */
 export class ModelSelectionError extends Error {

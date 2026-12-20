@@ -15,6 +15,7 @@ import type {
   ConfigSnapshot,
   ModelEngine,
   ModelInfo,
+  ModelSelection,
   OutgoingPart,
   SendOptions,
   InlineKeyboard,
@@ -29,6 +30,7 @@ import {
   AttachmentError,
   AttachmentFileError,
   PhotoInputError,
+  ModelSelectionError,
   ResponseFileError,
   RequestStopped,
   isUserFacingRequestError,
@@ -63,6 +65,7 @@ interface Dependencies {
 }
 const NO_SPACE = "На диске нет места. Прежние материалы сохранены.";
 const REPEAT_CALLBACK = "repeat:";
+const REASONING_LEVELS: readonly string[] = ["low", "medium", "high"];
 const RECOVERY_PROMPT = "Обработка прервалась. Неизвестно, завершил ли Codex задание. Повторить его или перейти к следующему?";
 const OPEN_TOPIC = "Откройте или создайте тему в личном чате и отправьте запрос в ней. Каждая тема хранит отдельный диалог.";
 const BUSY =
@@ -253,8 +256,10 @@ export class BotController implements Bot {
         return;
       }
       this.deps.store.accept(update.update_id);
-      if (userId === config.ownerId) this.bumpPicker(address);
-      this.control(() => this.modelCallback(address, callback.id, callback.data, config));
+      if (data?.startsWith("pick:")) {
+        this.bumpPicker(address);
+        this.control(() => this.modelCallback(address, callback.id, data, config));
+      }
       return;
     }
     if (update.edited_message) {
@@ -331,14 +336,14 @@ export class BotController implements Bot {
         return;
       }
       if (command === "text" && !this.busy(state) && state.lastResponse) {
-        if (userId === config.ownerId) this.invalidatePicker(address);
+        this.invalidatePicker(address);
         state.delivery = { parts: formatText(state.lastResponse), next: 0 };
         this.deps.store.accept(update.update_id, state);
         this.launch(address, () => this.deliver(address));
         return;
       }
       this.deps.store.accept(update.update_id, state);
-      if (command === "model" && userId === config.ownerId && !this.busy(state))
+      if (command === "model" && !this.busy(state))
         this.invalidatePicker(address);
       this.control(() => this.command(command, state, config));
       return;
@@ -736,7 +741,7 @@ export class BotController implements Bot {
   }
   private startRequest(state: DialogueState, config: BotConfig, updateId?: number, admitted = false): void {
     state.request!.phase = "preparing";
-    if (state.userId === config.ownerId) this.invalidatePicker(state);
+    this.invalidatePicker(state);
     if (updateId === undefined) this.deps.store.put(state);
     else this.deps.store.accept(updateId, state);
     if (!admitted && this.atCapacity(config)) {
@@ -941,12 +946,7 @@ export class BotController implements Bot {
           .catch(() => {});
     };
     let typing: ReturnType<typeof setInterval> | undefined;
-    const selection = (userId === config.ownerId
-      ? state.selection
-      : undefined) ?? {
-      model: config.defaultModel,
-      effort: config.defaultEffort,
-    };
+    const selection = this.modelSelection(state, config);
     try {
       this.ensureActive(address, request.id, controller.signal);
       if (address.topicId && this.deps.telegram.sendDraft) {
@@ -1464,8 +1464,9 @@ export class BotController implements Bot {
         await this.safeText(
           address,
           OPEN_TOPIC + " Создание и переименование доступны в интерфейсе Telegram. /delete — удалить текущую тему и данные после подтверждения; штатное удаление темы не гарантирует немедленную очистку данных бота. Отправьте текст для Codex или фото и файлы. Текст задания можно добавить в подписи или отправить отдельным сообщением после материалов. После ошибки или остановки задания с вложениями отправьте /retry. Если исход неизвестен, выберите «Повторить» или «Пропустить» в /status. Для получения документа попросите PDF, Word, Excel, презентацию или другой файл. Для создания изображения напишите, например, «Нарисуй кота-космонавта»; образцы присылайте в этот диалог. Действуют возможности модели и лимиты подписки. /new — сброс диалога и материалов; /text — последний ответ текстом; /status — состояние." +
+            " /model — уровень рассуждения." +
             (id === config.ownerId
-              ? " /users — список доступа; /model — выбор модели; /broadcast <текст> — объявление одобренным пользователям."
+              ? " Владелец также может выбрать модель через /model. /users — список доступа; /broadcast <текст> — объявление одобренным пользователям."
               : ""),
         );
         break;
@@ -1512,13 +1513,8 @@ export class BotController implements Bot {
         );
         break;
       case "model":
-        if (id === config.ownerId) {
-          if (this.busy(state)) {
-            await this.safeText(address, BUSY);
-            break;
-          }
-          await this.showModels(address, config);
-        }
+        if (this.busy(state)) await this.safeText(address, BUSY);
+        else await this.showModels(address, config);
         break;
       default:
         await this.safeText(address, "Неизвестная команда. Список команд: /help.");
@@ -1634,13 +1630,18 @@ export class BotController implements Bot {
   private async models(): Promise<ModelInfo[]> {
     return this.deps.engine.listModels(this.controlAbort.signal);
   }
-  private ownerIdle(address: DialogueAddress): boolean {
-    const userId = address.userId;
+  private modelSelection(state: DialogueState, config: BotConfig): ModelSelection {
+    const choice = state.selection;
+    if (choice && REASONING_LEVELS.includes(choice.effort) &&
+        (state.userId === config.ownerId || choice.model === config.defaultModel)) return choice;
+    return {model: config.defaultModel, effort: config.defaultEffort};
+  }
+  private pickerIdle(address: DialogueAddress): boolean {
     const snapshot = this.deps.config.snapshot();
     return (
       snapshot.valid &&
       !this.closed &&
-      snapshot.config.ownerId === userId &&
+      this.allowed(address.userId, snapshot.config) &&
       !this.busy(this.deps.store.get(address))
     );
   }
@@ -1660,18 +1661,35 @@ export class BotController implements Bot {
     this.bumpPicker(address);
     this.clearPicker(address);
   }
+  private sendEffortPicker(address: DialogueAddress, model: ModelInfo, current?: string): Promise<number> {
+    const efforts = REASONING_LEVELS.filter(effort => model.supportedEfforts.includes(effort));
+    if (!efforts.length) throw new ModelSelectionError("Для этой модели нет доступных уровней рассуждения.");
+    return this.deps.telegram.sendText(address.userId,
+      `Модель ${model.id}.${current ? ` Текущий уровень: ${current}.` : ""} Выберите уровень рассуждения.`, {
+        signal: this.topicSignal(address),
+        message_thread_id: address.topicId,
+        reply_markup: {inline_keyboard: efforts.map(effort => [
+          {text: effort, callback_data: this.pick(address, model.id, effort)},
+        ])},
+      });
+  }
   private async showModels(address: DialogueAddress, config: BotConfig): Promise<void> {
     const userId = address.userId;
     const signal = this.topicSignal(address);
     const revision = this.pickerRevision.get(dialogueKey(address));
     try {
-      const models = await this.models(),
-        selection = this.deps.store.get(address).selection ?? {
-          model: config.defaultModel,
-          effort: config.defaultEffort,
-        };
-      if (revision !== this.pickerRevision.get(dialogueKey(address)) || !this.ownerIdle(address)) return;
+      const models = (await this.models()).filter(model =>
+        REASONING_LEVELS.some(effort => model.supportedEfforts.includes(effort)));
+      if (revision !== this.pickerRevision.get(dialogueKey(address)) || !this.pickerIdle(address)) return;
+      const selection = this.modelSelection(this.deps.store.get(address), config);
       this.clearPicker(address);
+      if (userId !== config.ownerId) {
+        const model = models.find(item => item.id === config.defaultModel);
+        if (!model) throw new ModelSelectionError("Модель GPT‑6.2 Sol сейчас недоступна в Codex.");
+        await this.sendEffortPicker(address, model, selection.effort);
+        return;
+      }
+      if (!models.length) throw new ModelSelectionError("Сейчас нет моделей с доступными уровнями рассуждения.");
       await this.deps.telegram.sendText(
         userId,
         `Текущая модель: ${selection.model}, рассуждение: ${selection.effort}. Выберите модель:`,
@@ -1687,54 +1705,41 @@ export class BotController implements Bot {
           },
         },
       );
-    } catch {
+    } catch (error) {
       await this.safeText(
         address,
-        "Каталог моделей сейчас недоступен. Повторите /model позже.",
+        error instanceof ModelSelectionError ? error.message : "Каталог моделей сейчас недоступен. Повторите /model позже.",
       );
     }
   }
   private async modelCallback(
     address: DialogueAddress,
     callbackId: string,
-    data: string | undefined,
+    data: string,
     config: BotConfig,
   ): Promise<void> {
-    const userId = address.userId;
-    if (userId !== config.ownerId) return;
-    const signal = this.topicSignal(address);
     const revision = this.pickerRevision.get(dialogueKey(address));
-    if (!this.ownerIdle(address)) {
+    if (!this.pickerIdle(address)) {
       try {
         await this.deps.telegram.answerCallback(callbackId, BUSY, this.controlAbort.signal);
       } catch {}
       return;
     }
     try {
-      const token = /^pick:([a-f0-9]{16})$/.exec(data ?? "")?.[1],
+      const token = /^pick:([a-f0-9]{16})$/.exec(data)?.[1],
         choice = token ? this.picker.get(token) : undefined;
-      if (!choice || choice.key !== dialogueKey(address)) throw new Error("Invalid selection");
+      if (!choice || choice.key !== dialogueKey(address) ||
+          (address.userId !== config.ownerId && (!choice.effort || choice.model !== config.defaultModel)))
+        throw new Error("Invalid selection");
       const models = await this.models(),
         model = models.find((m) => m.id === choice.model);
-      if (!model || revision !== this.pickerRevision.get(dialogueKey(address)) || !this.ownerIdle(address))
+      if (!model || revision !== this.pickerRevision.get(dialogueKey(address)) || !this.pickerIdle(address))
         throw new Error("Invalid selection");
       if (!choice.effort) {
         this.clearPicker(address);
-        await this.deps.telegram.sendText(
-          userId,
-          `Модель ${model.id}. Выберите уровень рассуждения:`,
-          {
-            signal,
-            message_thread_id: address.topicId,
-            reply_markup: {
-              inline_keyboard: model.supportedEfforts.map((effort) => [
-                { text: effort, callback_data: this.pick(address, model.id, effort) },
-              ]),
-            },
-          },
-        );
+        await this.sendEffortPicker(address, model);
       } else {
-        if (!model.supportedEfforts.includes(choice.effort))
+        if (!REASONING_LEVELS.includes(choice.effort) || !model.supportedEfforts.includes(choice.effort))
           throw new Error("Invalid selection");
         const current = this.deps.store.get(address);
         current.selection = { model: model.id, effort: choice.effort };

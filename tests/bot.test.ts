@@ -97,7 +97,7 @@ function fixture(t: any, openStore = (path: string) => new SqliteStore(path), li
       };
     },
     listModels: async () => [
-      { id: "gpt-6.2-sol", supportedEfforts: ["medium", "high"] },
+      { id: "gpt-6.2-sol", supportedEfforts: ["low", "medium", "high"] },
     ],
     deleteThread: async () => {},
     bindLegacyThread: async () => {},
@@ -428,7 +428,7 @@ test("approved users receive independent answers and their dialogue survives SQL
   assert.equal(f.requests.at(-1).threadId, "thread-2");
   assert.equal(f.requests[0].model, "gpt-6.2-sol");
   assert.equal(f.requests.at(-1).model, "gpt-6.2-sol");
-  assert.equal(f.requests[0].effort, "medium");
+  assert.equal(f.requests[0].effort, "high");
 });
 
 test("an unavailable model error reaches the approved user and their completed thread remains usable", async (t) => {
@@ -528,7 +528,7 @@ test("an ordinary approved user receives generated images in order in their exis
   ]);
   assert.equal(f.requests.at(-1).threadId, "thread-2");
   assert.equal(f.requests.at(-1).model, "gpt-6.2-sol");
-  assert.equal(f.requests.at(-1).effort, "medium");
+  assert.equal(f.requests.at(-1).effort, "high");
 });
 
 test("a safe generation failure resumes error delivery after SQLite reopen without repeating generation", async (t) => {
@@ -805,12 +805,12 @@ test("saved generated images resume in order after SQLite reopen without resendi
 
 test("owner picker binds model identity when catalog order changes and survives reset/restart", async (t) => {
   const f = fixture(t);
-  const a = { id: "gpt-6.2-sol", supportedEfforts: ["medium", "high"] },
+  const a = { id: "gpt-6.2-sol", supportedEfforts: ["medium", "high", "xhigh"] },
     b = { id: "gpt-6.1-sol", supportedEfforts: ["low"] };
   f.engine.listModels = async () => [a, b];
   await f.bot.handleUpdate(f.update(1, "/model"));
   await f.bot.drain();
-  assert.match(f.sent.at(-1)!.text, /gpt-6\.2-sol, рассуждение: medium/);
+  assert.match(f.sent.at(-1)!.text, /gpt-6\.2-sol, рассуждение: high/);
   const modelData =
     f.sent.at(-1)!.options.reply_markup.inline_keyboard[0][0].callback_data;
   f.engine.listModels = async () => [b, a];
@@ -826,6 +826,7 @@ test("owner picker binds model identity when catalog order changes and survives 
   await f.bot.handleUpdate(callback(modelData));
   await f.bot.drain();
   assert.match(f.sent.at(-1)!.text, /gpt-6\.2-sol/);
+  assert.deepEqual(f.sent.at(-1)!.options.reply_markup.inline_keyboard.map(([button]: any) => button.text), ["medium", "high"]);
   const effortData =
     f.sent.at(-1)!.options.reply_markup.inline_keyboard[1][0].callback_data;
   await f.bot.handleUpdate(callback(effortData));
@@ -837,6 +838,49 @@ test("owner picker binds model identity when catalog order changes and survives 
   await f.bot.drain();
   assert.equal(f.requests.at(-1).model, "gpt-6.2-sol");
   assert.equal(f.requests.at(-1).effort, "high");
+});
+
+test("approved users can set low, medium or high for Sol in their own topic", async (t) => {
+  const f = fixture(t);
+  f.engine.listModels = async () => [
+    {id: "another-model", supportedEfforts: ["high"]},
+    {id: "gpt-6.2-sol", supportedEfforts: ["ultra", "medium", "high", "xhigh", "low"]},
+  ];
+  f.store.put({userId: 2, topicId: 10, history: [], selection: {model: "gpt-6.2-sol", effort: "xhigh"}});
+  await f.bot.handleUpdate(f.update(2, "Use the default"));
+  await f.bot.drain();
+  assert.equal(f.requests.at(-1).effort, "high");
+
+  await f.bot.handleUpdate(f.update(2, "/model"));
+  await f.bot.drain();
+  assert.match(f.sent.at(-1)!.text, /gpt-6\.2-sol.*high/);
+  const rows = f.sent.at(-1)!.options.reply_markup.inline_keyboard;
+  assert.deepEqual(rows.map(([button]: any) => button.text), ["low", "medium", "high"]);
+  const token = rows[0][0].callback_data;
+  const select = (topicId: number): TelegramUpdate => ({
+    update_id: f.update(2, "").update_id,
+    callback_query: {
+      id: `effort-${topicId}`, from: {id: 2}, data: token,
+      message: {message_thread_id: topicId, message_id: 1, date: 0, chat: {id: 2, type: "private"}},
+    },
+  });
+  await f.bot.handleUpdate(select(11));
+  await f.bot.drain();
+  assert.equal(f.store.get(2, 11).selection, undefined);
+  await f.bot.handleUpdate(select(10));
+  await f.bot.drain();
+  await f.bot.handleUpdate(f.update(2, "/new"));
+  await f.bot.drain();
+  await f.reopen();
+  const otherTopic = f.update(2, "Use the default in this topic");
+  otherTopic.message!.message_thread_id = 11;
+  await f.bot.handleUpdate(otherTopic);
+  await f.bot.handleUpdate(f.update(2, "Use my selection"));
+  await f.bot.drain();
+  assert.deepEqual(f.requests.slice(1).map(({topicId, model, effort}) => [topicId, model, effort]), [
+    [11, "gpt-6.2-sol", "high"],
+    [10, "gpt-6.2-sol", "low"],
+  ]);
 });
 
 test("permanent Telegram delivery failure releases the user without repeated sends", async (t) => {
@@ -3198,7 +3242,8 @@ for (const mode of ["photo", "stop", "restart", "mismatch", "ended", "switch"]) 
     f.telegram.downloadFile=async()=>Buffer.from("ffd8ff","hex");
     const run=f.engine.run;
     const next=Promise.withResolvers<void>();
-    f.engine.run=r=>["inspect-steer","next-steer"].includes(r.text) ? engine.run({...r,onTurn:steer=>{
+    // Use a supported effort from the RPC fixture regardless of the local model default.
+    f.engine.run=r=>["inspect-steer","next-steer"].includes(r.text) ? engine.run({...r,effort:"medium",onTurn:steer=>{
       r.onTurn?.(steer);
       if(r.text==="next-steer")next.resolve();
     },onProgress:event=>{
