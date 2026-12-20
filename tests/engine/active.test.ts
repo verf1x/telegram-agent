@@ -20,7 +20,7 @@ test('real app-server resumes only inside Docker with synthetic credentials',{sk
   writeFileSync(join(root,'.codex/auth.json'),JSON.stringify({auth_mode:'chatgpt',tokens:{access_token:'synthetic'}}));
   let pending='',output='',extra='',mode='normal';
   let denied='';
-  let schemas:string[]=[],history='',exported=false;
+  let schemas:string[]=[],history='',exported=false,revisionVerified=false;
   const cancel=new AbortController();
   const running=(id:string)=>execFileSync('docker',['ps','-q','--filter','id='+id]).length>0;
   const server=createServer(async(req,res)=>{
@@ -56,7 +56,10 @@ test('real app-server resumes only inside Docker with synthetic credentials',{sk
       if(mode==='stop'){cancel.abort();return res.end();}
     }
     const select=result && mode==='export' && !exported;
-    if(select)exported=true;
+    if(select){
+      exported=true;
+      revisionVerified=String(result.output).includes('revision-verified');
+    }
     const item=mode==='view' && !result
       ? {type:'function_call',name:'view_image',call_id:pending=randomUUID(),
         arguments:JSON.stringify({path:'/work/detail.png'})}
@@ -206,7 +209,7 @@ PYTHON
     }});
     assert.ok(history.includes('OLD_MARKER'));
     assert.ok(history.includes('PASS'));
-    assert.ok(history.includes('revision-verified'));
+    assert.ok(revisionVerified);
     assert.ok(readFileSync(join(work,'chart.png')).length>1000);
     assert.deepEqual(selected,['edited.xlsx']);
     assert.deepEqual(answer.fileIds,['selected']);

@@ -89,6 +89,7 @@ npm start
 Для проверки старой сессии с настоящими app-server и Docker задайте путь к бинарнику Codex. Тест использует временный профиль, синтетические документы и локальный имитатор модели.
 
 ```sh
+export VERFIX_CODEX_BINARY="${VERFIX_CODEX_BINARY:-$HOME/.local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex}"
 VERFIX_TEST_EXEC="$VERFIX_CODEX_BINARY" node --test tests/engine/active.test.ts
 ```
 
@@ -192,6 +193,7 @@ docker build -t verfix-files:1 -f src/files/Dockerfile src/files
 Проверки настоящей среды документов включаются отдельно:
 
 ```sh
+export VERFIX_CODEX_BINARY="${VERFIX_CODEX_BINARY:-$HOME/.local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex}"
 VERFIX_TEST_EXEC="$VERFIX_CODEX_BINARY" VERFIX_TEST_FILES=1 node --test tests/files/*.test.ts tests/engine/*.test.ts
 ```
 
