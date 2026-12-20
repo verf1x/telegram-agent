@@ -38,7 +38,7 @@ import {
 import { BROADCAST_CALLBACK, BROADCAST_COMMAND, BroadcastController } from "./broadcast.ts";
 import { formatAnswer, formatText } from "./telegram/format.ts";
 import { DraftRateLimit, RequestPreview, STOP_CALLBACK } from "./telegram/preview.ts";
-import { TelegramError } from "./telegram/transport.ts";
+import { TelegramError, UnconfirmedDocument } from "./telegram/transport.ts";
 import { dialogueOperations, DialogueFileQuotaError, SqliteStore, StoredDialogueError, StoredFileUnavailableError } from "./store.ts";
 import type { AttachmentTask, DialogueState, TaskSource } from "./store.ts";
 import { compactionInput, recentHistoryStart, SUMMARY_BYTES } from "./dialogue-context.ts";
@@ -682,7 +682,11 @@ export class BotController implements Bot {
                     name,mime,chunks:this.deps.telegram.downloadStream(ref.fileId,ref.size,controller.signal),
                   },controller.signal,ref.fileId);
               if (!stored) throw new StoredFileUnavailableError();
-              files.push({name,mime,originalFileId:stored.id,index});
+              const preview = this.deps.attachments && stored.size <= ATTACHMENT_LIMITS.fileBytes &&
+                total + stored.size <= ATTACHMENT_LIMITS.batchBytes && index < ATTACHMENT_LIMITS.files;
+              if (preview) total += stored.size;
+              files.push({name,mime,originalFileId:stored.id,index,
+                ...(preview ? {bytes:this.deps.store.readFile(address,stored.id)} : {})});
               continue;
             }
             let bytes: Uint8Array;
@@ -732,12 +736,12 @@ export class BotController implements Bot {
               const result = await this.abortable(this.deps.attachments.prepare([{...file,bytes:file.bytes}], controller.signal), controller.signal);
               if (result.length === 1) prepared = result[0];
             } catch (error) {
-              if (error instanceof AttachmentFileError) {
+              if (error instanceof AttachmentFileError && !config.localTelegram) {
                 const advice = macroWorkbook ? " Если книга открывается, пересохраните её в .xlsx без макросов." : "";
                 this.excludeAttachment(address, file.index, error.message + advice, file.originalFileId);
                 continue;
               }
-              if (!(error instanceof AttachmentError) || error instanceof AttachmentReaderUnavailableError) throw error;
+              if (!(error instanceof AttachmentError) || (!config.localTelegram && error instanceof AttachmentReaderUnavailableError)) throw error;
               exceedsPreparationLimit = error instanceof AttachmentBatchError;
             }
             this.ensureActive(address, request.id, controller.signal);
@@ -1145,7 +1149,9 @@ export class BotController implements Bot {
           const current = this.deps.store.get(address);
           if (current.delivery) {
             const text = missing ? "Сохранённый файл ответа недоступен. Попросите создать его заново."
-              : "Не удалось доставить один из файлов. Telegram отклонил отправку (код " + error.code + "). Файл сохранён в диалоге. Попросите отправить его повторно.";
+              : "Не удалось доставить один из файлов. " +
+                (error instanceof TelegramError ? error.fileReason : "Telegram отклонил отправку.") +
+                " Код " + error.code + ". Файл сохранён в диалоге. Попросите отправить его повторно.";
             current.delivery.parts[current.delivery.next] = {kind: "text", text};
             this.deps.store.put(current);
           }
@@ -1175,9 +1181,8 @@ export class BotController implements Bot {
               );
             this.deps.store.put(current);
             if (part.kind === "file" && snapshot.config.localTelegram && failures === 1 && !controller.signal.aborted) {
-              const reason = error instanceof TelegramError && error.code
-                ? "Код ошибки Bot API " + error.code + "."
-                : "Соединение с Bot API прервалось.";
+              const reason = error instanceof UnconfirmedDocument ? error.message
+                : error instanceof TelegramError ? error.fileReason : "Не удалось передать сохранённый файл.";
               await this.safeText(address, reason + " Доставка файла не подтверждена. Файл сохранён, повторю отправку.");
             }
           }

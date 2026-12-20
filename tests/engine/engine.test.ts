@@ -695,3 +695,23 @@ for (const history of ['paginated', 'legacy'] as const) {
     } finally { await engine.close(); await rm(runtimeDir, {recursive: true, force: true}); }
   });
 }
+
+test('local export_files routes a large Docker result through streaming persistence',{skip:!process.env.VERFIX_TEST_FILES},async t=>{
+  const runtimeDir=await mkdtemp(join(tmpdir(),'verfix-stream-'));
+  const engine=new CodexEngine({runtimeDir,codexCommand:resolve('tests/fixtures/codex.mjs')});
+  t.after(async()=>{ await engine.close(); await rm(runtimeDir,{recursive:true,force:true}); });
+  let size=0;
+  const result=await engine.run({
+    userId:2,text:'files:stream',model:'gpt-6.1-sol',effort:'medium',
+    signal:AbortSignal.timeout(30000),onThread:()=>{},
+    onFile:async()=>assert.fail('buffered export'),
+    onStreamFile:async ({chunks,name,mime})=>{
+      for await(const part of chunks) size+=part.byteLength;
+      return {id:'large',name,mime,size};
+    },
+  });
+  assert.equal(size,51*1024*1024);
+  assert.deepEqual(result.fileIds,['large']);
+  const instructions=await readFile(join(runtimeDir,'codex','dialogs',result.threadId,'home','fake-instructions'),'utf8');
+  assert.doesNotMatch(instructions,/50 MB each/);
+});

@@ -5,6 +5,7 @@ import {mkdtemp, mkdir, rm, writeFile, symlink, link} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createHash} from 'node:crypto';
+import {openLocalStore} from '../store.ts';
 import {TelegramApi} from './transport.ts';
 
 async function fixture(t:TestContext, handler:RequestListener) {
@@ -26,6 +27,7 @@ const chunk = Buffer.alloc(1024*1024,0xab);
 async function sample(path:string, count:number) {
   const hash = createHash('sha256');
   for(let i=0;i<count;i++) {
+    chunk.writeUInt32LE(i);
     await writeFile(path,chunk,{flag:'a'});
     hash.update(chunk);
   }
@@ -39,8 +41,17 @@ test('local getFile streams a 21 MiB original from the bot directory',async t=>{
   });
   const path = join(directory,'файл.bin');
   const expected = await sample(path,21);
+  const store = openLocalStore(join(directory,'..','..','test.sqlite'));
+  const address = {userId:2,topicId:77};
+  store.put({...address,history:[],request:{id:'task',text:'check',started:1}});
+  const file = await store.saveStream(address,'task',{
+    chunks:api.downloadStream('id',21*chunk.length),name:'file.bin',mime:'application/octet-stream',
+  },new AbortController().signal,'id');
   const hash = createHash('sha256');
-  for await(const part of api.downloadStream('id',21*chunk.length)) {
+  const blob = await store.fileBlob(address,file.id);
+  await assert.rejects(store.fileBlob({...address,topicId:78},file.id));
+  store.close();
+  for await(const part of blob.stream()) {
     assert.ok(part.length<=chunk.length);
     hash.update(part);
   }
@@ -73,13 +84,14 @@ test('sendDocument retries the same 51 MiB disk file after disconnect and checks
     assert.equal(req.url,'/bot123:secret/sendDocument');
     if (++attempt===1) { req.once('data',()=>req.destroy()); return; }
     const hash = createHash('sha256');
-    let header = Buffer.alloc(0), left = size;
+    let header = Buffer.alloc(0), left = size, readingHeader = true;
     for await(let data of req) {
-      if(!header.length || !header.includes('filename=')) {
+      if(readingHeader) {
         const bytes = Buffer.concat([header,data]);
         const filename = bytes.indexOf('filename=');
         const end = bytes.indexOf('\r\n\r\n',filename);
         if(filename<0 || end<0) { header=bytes; continue; }
+        readingHeader=false;
         header=bytes.subarray(0,end);
         assert.match(header.toString(),/message_thread_id"\r\n\r\n77/);
         data=bytes.subarray(end+4);
@@ -96,7 +108,7 @@ test('sendDocument retries the same 51 MiB disk file after disconnect and checks
   const {openAsBlob} = await import('node:fs');
   const send = async()=>api.sendStoredFile(2,{name:'answer',blob:await openAsBlob(path)}, {message_thread_id:77});
   await assert.rejects(send,/network error/);
-  await assert.rejects(send,/Telegram/);
+  await assert.rejects(send,/не подтвердил.*размер/);
   assert.equal(await send(),7);
 });
 
@@ -111,4 +123,14 @@ test('local settings must be paired and cannot point to an external server',asyn
     await writeFile(env,'TELEGRAM_BOT_TOKEN=123:secret\nOWNER_TELEGRAM_ID=2\n'+settings);
     assert.throws(()=>new FileConfigSource(env),/TELEGRAM_LOCAL_URL/);
   }
+});
+
+test('getFile explains a refusal without exposing the remote description',async t=>{
+  const {api}=await fixture(t,(_,res)=>{
+    res.writeHead(400);
+    res.end(JSON.stringify({ok:false,error_code:400,description:'Bad Request: file is too big /bot123:secret'}));
+  });
+  await assert.rejects(async()=>{
+    for await(const _ of api.downloadStream('id')) assert.fail();
+  },(error:Error)=>/размер/i.test(error.message)&&!error.message.includes('secret'));
 });

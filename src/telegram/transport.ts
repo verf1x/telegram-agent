@@ -10,16 +10,29 @@ export class TelegramError extends Error {
   readonly code: number;
   readonly richUnsupported: boolean;
   readonly topicMissing: boolean;
+  readonly fileReason: string;
   constructor(code: number, description: string, retryAfter?: number, richUnsupported = false) {
     // Descriptions and network causes can include the URL, hence the bot token.
     super(`Telegram API: ${code || 'network error'}`);
     this.name = 'TelegramError';
     this.code = code;
+    this.fileReason = code === 413 || /file (is )?too (big|large)|FILE_TOO_BIG/i.test(description)
+      ? "Размер файла превышает предел Telegram."
+      : /file_id|file identifier|FILE_REFERENCE/i.test(description) ? "Telegram не принял идентификатор файла."
+      : code === 429 ? "Telegram ограничил частоту запросов."
+      : code === 404 || code === 410 ? "Файл недоступен на сервере Telegram."
+      : code === 400 ? "Telegram отклонил параметры запроса."
+      : code >= 500 ? "Сервер Telegram временно недоступен."
+      : code ? "Telegram отклонил запрос." : "Соединение с Bot API прервалось.";
     this.retryAfter = retryAfter;
     this.permanent = code >= 400 && code < 500 && ![408,409,429].includes(code);
     this.richUnsupported = richUnsupported;
     this.topicMissing = code === 400 && /TOPIC_ID_INVALID|TOPIC_DELETED|message thread not found|topic (not found|does not exist)/i.test(description);
   }
+}
+
+export class UnconfirmedDocument extends Error {
+  constructor() { super("Telegram не подтвердил номер сообщения или размер отправленного файла."); }
 }
 
 export class TelegramApi implements TelegramTransport {
@@ -42,7 +55,10 @@ export class TelegramApi implements TelegramTransport {
         method:'POST', signal:combined, redirect:'error',
         ...(data instanceof FormData ? {body:data} : {headers:{'content-type':'application/json'},body:JSON.stringify(data)}),
       });
-      const body = await response.json() as {ok?:boolean;result:T;error_code?:number;description?:string;parameters?:{retry_after?:number}};
+      const body = await response.json().catch(error=>{
+        if (!response.ok) throw new TelegramError(response.status,'');
+        throw error;
+      }) as {ok?:boolean;result:T;error_code?:number;description?:string;parameters?:{retry_after?:number}};
       if (!response.ok || !body.ok) {
         const code = body.error_code ?? response.status;
         const description = body.description ?? '';
@@ -89,9 +105,8 @@ export class TelegramApi implements TelegramTransport {
     } catch (error) {
       signal?.throwIfAborted();
       if (error instanceof AttachmentError) throw error;
-      if (error instanceof TelegramError) throw new AttachmentError(error.code
-        ? 'Telegram отклонил загрузку вложения (код '+error.code+').'
-        : 'Соединение с Bot API прервалось при загрузке вложения.');
+      if (error instanceof TelegramError) throw new AttachmentError(
+        'Не удалось загрузить вложение. '+error.fileReason+(error.code ? ' Код '+error.code+'.' : ''));
       throw new AttachmentError('Не удалось прочитать вложение из папки локального Bot API.');
     }
   }
@@ -162,7 +177,7 @@ export class TelegramApi implements TelegramTransport {
     const sent = await this.#call<{message_id:number;document?:{file_size?:number}}>('sendDocument',form,options.signal,this.#filesDir ? 1_200_000 : 120_000);
     if (!Number.isSafeInteger(sent?.message_id) || sent.message_id <= 0 ||
         (this.#filesDir && sent.document?.file_size !== file.blob.size))
-      throw new TelegramError(502,'incomplete receipt');
+      throw new UnconfirmedDocument();
     return sent.message_id;
   }
   async sendPart(chatId: ChatId, part: OutgoingPart, options: SendOptions = {}): Promise<number> {

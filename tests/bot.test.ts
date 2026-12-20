@@ -8,7 +8,7 @@ import { openLocalStore, SqliteStore } from "../src/store.ts";
 import { AttachmentError, ImageGenerationError, ModelContextError, ModelSelectionError } from "../src/contracts.ts";
 import { createBot } from "../src/bot.ts";
 import { SandboxedAttachmentReader } from "../src/attachments/reader.ts";
-import { TelegramError } from "../src/telegram/transport.ts";
+import { TelegramError, UnconfirmedDocument } from "../src/telegram/transport.ts";
 import type {
   AttachmentReader,
   ConfigSnapshot,
@@ -2900,4 +2900,38 @@ test("local file delivery reports Telegram rejection and keeps the selected resu
   assert.match(f.sent.at(-1)!.text,/413.*сохранён/);
   await f.reopen();
   assert.equal(f.store.listFiles({userId:2,topicId:10})[0]?.size,51*1024*1024);
+});
+
+test('local Telegram keeps the inline preview for small files',async t=>{
+  const f=fixture(t,{prepare:async ([file])=>[{name:file!.name,text:Buffer.from(file!.bytes).toString(),images:[]}]},openLocalStore);
+  f.writeConfig(f.configText("2","TELEGRAM_LOCAL_URL=http://127.0.0.1:8081\nTELEGRAM_FILES_DIR=/tmp/telegram"));
+  f.telegram.downloadStream=async function*(){yield Buffer.from("note");};
+  await f.bot.handleUpdate(fileUpdate(f.update(2,""),"small.txt","read"));
+  await f.bot.drain();
+  assert.equal(f.requests[0].attachments[0].text,"note");
+});
+
+test('unconfirmed local document stays in the outbox until a successful retry',async t=>{
+  const f=fixture(t,undefined,openLocalStore);
+  f.writeConfig(f.configText("2","TELEGRAM_LOCAL_URL=http://127.0.0.1:8081\nTELEGRAM_FILES_DIR=/tmp/telegram"));
+  const address={userId:2,topicId:10};
+  const file=f.store.saveFile(address,{name:'result',mime:'text/plain',bytes:Buffer.from('ready')});
+  const received:string[]=[];
+  f.telegram.sendStoredFile=async (_,file)=>{
+    received.push(await file.blob.text());
+    if(received.length===1) throw new UnconfirmedDocument();
+    return 17;
+  };
+  f.store.put({...address,history:[],delivery:{next:0,parts:[{kind:'file',id:file.id}]}});
+  await f.bot.recover();
+  await f.bot.drain();
+  assert.match(f.sent.at(-1)!.text,/не подтвердил.*размер.*повторю/);
+  const state=f.store.get(address);
+  assert.equal(state.delivery?.next,0);
+  state.delivery!.retryAt=0;
+  f.store.put(state);
+  await f.reopen();
+  await f.bot.drain();
+  assert.deepEqual(received,['ready','ready']);
+  assert.equal(f.store.get(address).delivery,undefined);
 });
