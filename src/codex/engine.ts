@@ -13,10 +13,10 @@ import {
   ResponseFileError,
   isUserFacingRequestError,
 } from '../contracts.ts';
-import {diskFull} from '../resources.ts';
+import {diskFull,frameBudget} from '../resources.ts';
 import {ActiveWorkspaces} from '../files/active.ts';
 import {connectEnvironment} from './bridge.ts';
-import { frameBudget, Rpc, rejectedPhoto } from './rpc.ts';
+import { Rpc, rejectedPhoto } from './rpc.ts';
 import { IsolatedWorkspace } from '../files/workspace.ts';
 import { nativePng } from './images.ts';
 import { materialName } from '../files/payloads.ts';
@@ -524,6 +524,7 @@ export class CodexEngine implements ModelEngine {
         if(f.params?.threadId!==nativeId)return;
         if(!turnId){events.push(f);return;}
         if(f.params.turnId!==undefined&&f.params.turnId!==turnId)return;
+        silence?.refresh();
         if(f.method==='item/started'&&f.params.turnId===turnId){
           const item=f.params.item;
           if(item?.type==='agentMessage'&&item.phase==='final_answer'&&typeof item.id==='string')streamedItems.add(item.id);
@@ -564,7 +565,6 @@ export class CodexEngine implements ModelEngine {
         }
       };
       connection.onFrame=f=>{
-        silence?.refresh();
         if(!turnId){events.push(f);return;}
         consume(f);
       };
@@ -583,8 +583,8 @@ export class CodexEngine implements ModelEngine {
       // A progressing turn has no deadline. Disconnect a silent app-server.
       silence=setTimeout(()=>abort.abort(),20*60_000);
       const turn=await completed;
-      clearTimeout(silence);
       await Promise.allSettled(exportsPending);
+      clearTimeout(silence);
       if(abort.signal.aborted)throw new Error('Request cancelled');
       if(selectionPath && !checkpoint.hasExportTool && turn.status==='completed'){
         try {

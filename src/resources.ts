@@ -1,3 +1,4 @@
+import { getHeapStatistics } from "node:v8";
 import { readFileSync, statfsSync } from "node:fs";
 import { dirname } from "node:path";
 import type { BotConfig } from "./contracts.ts";
@@ -38,4 +39,10 @@ export function diskFull(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   const {code,errcode} = error as NodeJS.ErrnoException & {errcode?:number};
   return code === "ENOSPC" || code === "EDQUOT" || (code === "ERR_SQLITE_ERROR" && errcode === 13);
+}
+
+// Leave room for fragments, joined UTF-16 strings, parsed JSON, base64 and other turns.
+export function frameBudget():number {
+  const heap=getHeapStatistics();
+  return Math.floor(Math.min(process.availableMemory(),heap.heap_size_limit-heap.used_heap_size)/16);
 }

@@ -672,3 +672,14 @@ test("a turn above the former 24 MiB cap reaches Codex intact",async t=>{
     model:"gpt-6.1-sol",effort:"medium",signal:new AbortController().signal,onThread:()=>{}});
   assert.match(result.text,/history tail: true/);
 });
+
+test("RPC activity renews the silence deadline and a stalled turn is cancelled",{timeout:5000},async t=>{
+  const runtimeDir=await mkdtemp(join(tmpdir(),"verfix-silence-"));
+  const engine=new CodexEngine({runtimeDir,codexCommand:resolve("tests/fixtures/codex.mjs")});
+  t.after(async()=>{await engine.close();await rm(runtimeDir,{recursive:true,force:true});});
+  const timer=globalThis.setTimeout;
+  t.mock.method(globalThis,"setTimeout",(fn,ms,...args)=>timer(fn,ms===1_200_000?500:ms,...args));
+  const base={userId:1,model:"gpt-6.1-sol",effort:"medium",signal:new AbortController().signal,onThread:()=>{}};
+  assert.equal((await engine.run({...base,text:"long-turn"})).text,"done");
+  await assert.rejects(engine.run({...base,text:"silent"}),/cancelled/);
+});

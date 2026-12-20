@@ -69,6 +69,16 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
    return;
   }
   send({id:x.id,result:{turn:{id:'turn-1'}}});
+  if(text==='silent'){
+   setInterval(()=>send({method:'item/started',params:{threadId:'unrelated',turnId:'other',item:{type:'webSearch',id:'s'}}}),100);
+   return;
+  }
+  if(text==='long-turn'){
+   const threadId=x.params.threadId;
+   for(let i=1;i<=6;i++)setTimeout(()=>send({method:'item/started',params:{threadId,turnId:'turn-1',item:{type:'webSearch',id:String(i)}}}),100*i);
+   setTimeout(()=>send({method:'turn/completed',params:{threadId,turn:{id:'turn-1',status:'completed',items:[{id:'a',type:'agentMessage',phase:'final_answer',text:'done'}]}}}),750);
+   return;
+  }
   if(text==='reject-photo'){
    send({method:'turn/completed',params:{threadId:x.params.threadId,turn:{id:'turn-1',status:'failed',error:{codexErrorInfo:'badRequest',message:'Invalid image: SECRET'}}}});
    return;

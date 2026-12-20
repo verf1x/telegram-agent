@@ -513,11 +513,18 @@ export class BotController implements Bot {
   private warnAgainAfter = 0;
   private warnOwner(): void {
     const snapshot = this.deps.config.snapshot();
-    if (this.warned || !snapshot.valid) return;
+    if (this.warned || Date.now() < this.warnAgainAfter || !snapshot.valid) return;
     this.warned = true;
     this.warnAgainAfter = Date.now() + 60_000;
-    this.control(() => this.safeText({userId:snapshot.config.ownerId},
-      "На диске мало места. Проверьте разделы с базой, файлами и рабочим каталогом бота."));
+    this.control(async () => {
+      try {
+        await this.deps.telegram.sendText(snapshot.config.ownerId,
+          "На диске мало места. Проверьте разделы с базой, файлами и рабочим каталогом бота.",
+          {signal:this.controlAbort.signal});
+      } catch {
+        this.warned = false;
+      }
+    });
   }
   private async saveResult<T>(save: () => T | Promise<T>): Promise<T> {
     try { return await save(); }
@@ -528,7 +535,7 @@ export class BotController implements Bot {
     }
   }
   private releasing = false;
-  private nextRelease = 0;
+  private reclaimed = false;
   private atCapacity(config: BotConfig): boolean {
     if (!this.deps.resources) return false;
     if (this.releasing) return true;
@@ -538,10 +545,10 @@ export class BotController implements Bot {
     this.full = host.disk === 0;
     if (host.disk < GiB) this.warnOwner();
     else if (host.disk >= 2 * GiB && Date.now() >= this.warnAgainAfter) this.warned = false;
-    if (canStart(host, this.busyCount())) return false;
-    if (this.deps.engine.releaseIdle && Date.now() >= this.nextRelease) {
+    if (canStart(host, this.busyCount())) { this.reclaimed = false; return false; }
+    if (this.deps.engine.releaseIdle && !this.reclaimed) {
       this.releasing = true;
-      this.nextRelease = Date.now() + 1000;
+      this.reclaimed = true;
       this.control(async () => {
         try { await this.deps.engine.releaseIdle!(); }
         finally { this.releasing = false; this.resume(); }
@@ -598,7 +605,10 @@ export class BotController implements Bot {
     if (state.userId === config.ownerId) this.invalidatePicker(state);
     if (updateId === undefined) this.deps.store.put(state);
     else this.deps.store.accept(updateId, state);
-    if (!admitted && this.atCapacity(config)) return;
+    if (!admitted && this.atCapacity(config)) {
+      this.control(() => this.safeText(state, (this.full ? NO_SPACE + " " : "") + "Задание ждёт в очереди."));
+      return;
+    }
     this.slots.add(dialogueKey(state));
     this.launch(state, () => this.process(state, config));
   }
@@ -649,7 +659,7 @@ export class BotController implements Bot {
   }
   // A full SQLite volume may reject even the failure record. Re-read before
   // writing so later updates, including queued tasks, cannot be overwritten.
-  private interrupted = new Map<string, {address:DialogueAddress; due:number}>();
+  private readonly interrupted = new Map<string, {address:DialogueAddress; due:number}>();
   private recoverWrites(now: number): void {
     for (const [key, pending] of this.interrupted) {
       if (pending.due > now) { this.wakeAt(pending.due); continue; }
@@ -657,6 +667,7 @@ export class BotController implements Bot {
         const state = this.readSaved(pending.address);
         if (state?.request?.phase === "running")
           this.failRequest(state, state.request.threadId, "unknown");
+        this.dialogueRetries.delete(key);
         this.interrupted.delete(key);
       } catch (error) {
         if (!diskFull(error)) throw error;
@@ -935,6 +946,11 @@ export class BotController implements Bot {
           else imageParts.push(...formatAnswer({text:"",images:[image]}));
         }
         catch (error) {
+          if (diskFull(error)) {
+            this.warnOwner();
+            imageWarning = "\n\n" + NO_SPACE;
+            break;
+          }
           if (!(error instanceof ResponseFileError)) throw error;
           imageWarning = "\n\nГотова только часть изображений. " + error.message;
         }
@@ -992,7 +1008,9 @@ export class BotController implements Bot {
       const message = diskFull(error) ? NO_SPACE : isUserFacingRequestError(error) ? error.message
         : "Не удалось обработать запрос. Пожалуйста, повторите позже.";
       if (error instanceof PhotoInputError) current.request.workspacePhotosOnly = true;
-      this.failRequest(current, abandoned, diskFull(error) && current.request.phase === "running" ? "unknown" : {message});
+      const uncertain = diskFull(error) && current.request.phase === "running";
+      this.failRequest(current, abandoned, uncertain ? "unknown" : {message});
+      if (uncertain) this.control(() => this.safeText(address, NO_SPACE));
       if (abandoned) await this.cleanRetiredThreads(address);
     } finally {
       this.preparing.delete(dialogueKey(address));
@@ -1003,6 +1021,7 @@ export class BotController implements Bot {
       this.previews.delete(key);
     }
     this.slots.delete(key);
+    this.reclaimed = false;
     this.resume();
     if (!this.closed) await this.deliver(address);
   }
@@ -1691,9 +1710,10 @@ export class BotController implements Bot {
         const now = Date.now();
         this.recoverWrites(now);
         const dialogue = this.resumeSaved("dialogue", now);
+        const queue = this.resumeSaved("queue", now);
         const preview = this.deps.telegram.deleteMessage ? this.resumeSaved("preview", now) : Infinity;
         const broadcast = this.broadcasts.resume(now) ?? Infinity;
-        this.wakeAt(Math.min(dialogue, preview, broadcast));
+        this.wakeAt(Math.min(dialogue, queue, preview, broadcast));
       });
     });
   }
@@ -1704,24 +1724,20 @@ export class BotController implements Bot {
     this.retryTimer = setTimeout(() => this.resume(), Math.min(2_147_483_647, Math.max(0, at - Date.now())));
     this.retryTimer.unref();
   }
-  private resumeSaved(kind: "dialogue" | "preview", now: number): number {
+  private resumeSaved(kind: "dialogue" | "queue" | "preview", now: number): number {
     const preview = kind === "preview";
     const retries = preview ? this.previewRetries : this.dialogueRetries;
     let next = Infinity;
-    let blocked = false;
     for (const address of this.deps.store.scheduledDialogues(kind)) {
       if (address.dueAt >= next && address.dueAt > now) break;
       const key = dialogueKey(address);
       if (preview ? this.previews.has(key) || this.previewCleanups.has(key) : this.jobs.has(key)) continue;
       const due = Math.max(address.dueAt, retries.get(key) ?? 0);
       if (due > now) { next = Math.min(next, due); continue; }
-      if (address.waiting) {
+      if (kind === "queue") {
         const snapshot = this.deps.config.snapshot();
         if (!snapshot.valid) continue;
-        if (blocked ||= this.atCapacity(snapshot.config)) {
-          next = Math.min(next, now + 1000);
-          continue;
-        }
+        if (this.atCapacity(snapshot.config)) return Math.min(next, now + 1000);
         this.slots.add(key);
       }
       const failed = (error: unknown) => {

@@ -3126,6 +3126,7 @@ test("SQLITE_FULL after Codex returns never replays the turn or loses its queue"
   f.store.put=put;
   await new Promise(resolve=>setTimeout(resolve,1250));
   await f.bot.drain();
+  await f.reopen();
   assert.equal(f.store.get(2,10).request?.phase,"unknown");
   assert.equal(f.store.get(2,10).queue?.[0].text,"waiting");
   assert.equal(f.requests.length,1);
@@ -3170,4 +3171,28 @@ if (process.env.VERFIX_MEASURE_RESOURCES) test("measure resource scheduling",{ti
   const idle=process.cpuUsage(cpu);
   console.log({latencyMs,peakKiB:process.resourceUsage().maxRSS,rss,idleCpuUs:idle.user+idle.system,probes:f.probes-probes});
   assert.equal(f.probes,probes);
+});
+
+test("CPU pressure delays work until idle cleanup completes",async t=>{
+  const f=fixture(t);
+  const cleanup=Promise.withResolvers<void>();
+  f.host.cpuBusy=true;
+  f.engine.releaseIdle=()=>cleanup.promise;
+  await f.bot.handleUpdate(f.update(2,"wait"));
+  f.host.cpuBusy=false;
+  await f.bot.handleUpdate(f.update(1,"also wait"));
+  assert.equal(f.requests.length,0);
+  cleanup.resolve();
+  await f.bot.drain();
+  assert.equal(f.requests.length,2);
+});
+
+test("ENOSPC while saving a generated image explains the failure to its topic",async t=>{
+  const f=fixture(t);
+  f.engine.run=async()=>({text:"ready",threadId:"result",images:[{name:"image.png",mime:"image/png",bytes:generatedPng}]});
+  f.store.saveResponseImage=()=>{throw Object.assign(new Error("private"),{code:"ENOSPC"});};
+  await f.bot.handleUpdate(f.update(2,"draw"));
+  await f.bot.drain();
+  assert.ok(f.sent.some(m=>m.chatId===2 && m.options?.message_thread_id===10 && /нет места/.test(m.text)));
+  assert.equal(f.sent.filter(m=>m.chatId===1 && /диск/.test(m.text)).length,1);
 });

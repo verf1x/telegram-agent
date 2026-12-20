@@ -1,12 +1,6 @@
-import { getHeapStatistics } from 'node:v8';
+import { frameBudget } from '../resources.ts';
 import { PhotoInputError } from '../contracts.ts';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-
-// Leave room for fragments, joined UTF-16 strings, parsed JSON, base64 and other turns.
-export function frameBudget():number {
-  const heap=getHeapStatistics();
-  return Math.floor(Math.min(process.availableMemory(),heap.heap_size_limit-heap.used_heap_size)/16);
-}
 
 type Frame = {id?:number|string;method?:string;params?:any;result?:any;error?:unknown};
 // Never expose provider diagnostics, which may contain URLs or private input.

@@ -83,7 +83,7 @@ async function main(): Promise<void> {
     await chmod(database,0o600);
     const telegram = new TelegramApi(initial.botToken,initial.localTelegram);
     await telegram.requireTopics(stop.signal);
-    bot = createBot({config,store,engine,telegram,resources:hostResources});
+    bot = createBot({config,store,engine,telegram,resources:() => hostResources({...initial,databasePath:database})});
     if (stop.signal.aborted) return;
     await bot.recover();
     if (stop.signal.aborted) return;
