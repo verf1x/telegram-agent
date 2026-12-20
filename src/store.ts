@@ -27,6 +27,11 @@ export interface AttachmentTask {
   workspacePhotosOnly?: true;
 }
 
+export interface QueuedTask extends AttachmentTask {
+  id: string;
+  sources: TaskSource[];
+}
+
 export interface DialogueState extends DialogueAddress {
   autoNameTopic?: true;
   migration?: { phase: "creating" | "retry" };
@@ -61,11 +66,14 @@ export interface DialogueState extends DialogueAddress {
   lastResponse?: string;
   previewCleanup?: Array<{id: number; retryAt?: number}>;
   attachmentRetry?: AttachmentTask & { sources: TaskSource[] };
+  queue?: QueuedTask[];
+  clearQueueToken?: string;
   request?: AttachmentTask & {
     id: string;
     threadId?: string;
     repeat?: boolean;
     started: number;
+    phase?: "preparing" | "running" | "unknown";
     revoked?: boolean;
     stopped?: boolean;
     fileIds?: string[];
@@ -130,7 +138,10 @@ function parseState(value: string): DialogueState {
       (state.pending != null && (!Array.isArray(state.pending.refs) || !validDeadline(state.pending.readyAt))) ||
       (state.attachmentRetry != null && (!validAttachmentTask(state.attachmentRetry) || !state.attachmentRetry.attachments?.length ||
         !validSources(state.attachmentRetry.sources))) ||
+      (state.queue != null && (!Array.isArray(state.queue) || state.queue.some(task =>
+        !task?.id || typeof task.id !== "string" || !validAttachmentTask(task) || !validSources(task.sources)))) ||
       (state.request != null && (typeof state.request.id !== "string" || !validAttachmentTask(state.request) ||
+        (state.request.phase !== undefined && !["preparing", "running", "unknown"].includes(state.request.phase)) ||
         (state.request.threadId != null && typeof state.request.threadId !== "string") ||
         (state.request.fileIds != null && !stringList(state.request.fileIds)) ||
         (state.request.imageIds != null && !stringList(state.request.imageIds)))) ||
@@ -163,13 +174,15 @@ function addressOf(row: DialogueRow): DialogueAddress {
   return {userId: row.user_id, ...(row.topic_id ? {topicId: row.topic_id} : {})};
 }
 
-type DialogueOperation = {kind: "binding" | "delete" | "reset" | "delivery"; dueAt: number};
+type DialogueOperation = {kind: "binding" | "delete" | "reset" | "delivery" | "queue"; dueAt: number};
 export function dialogueOperations(state: DialogueState): DialogueOperation[] {
   if (state.legacyBinding) return [{kind: "binding", dueAt: state.bindingRetryAt ?? 0}];
   const operations: DialogueOperation[] = [];
   if (state.deleting) operations.push({kind: "delete", dueAt: state.deleting.retryAt ?? 0});
   if (state.reset) operations.push({kind: "reset", dueAt: state.reset.retryAt ?? 0});
   if (state.delivery) operations.push({kind: "delivery", dueAt: state.delivery.retryAt ?? 0});
+  if (!operations.length && (state.request ? state.request.phase === "preparing" && !state.request.revoked && !state.request.stopped : state.queue?.length))
+    operations.push({kind: "queue", dueAt: 0});
   return operations;
 }
 
@@ -180,9 +193,9 @@ function dialogueMetadata(state: DialogueState) {
     const at = preview?.retryAt ?? 0;
     previewDue = previewDue === null ? at : Math.min(previewDue, at);
   }
-  return [state.username ?? null, Number(Boolean(state.request || operations.length)),
+  return [state.username ?? null, Number(Boolean((state.request && state.request.phase !== "unknown" && state.request.phase !== "preparing") || operations.some(op => op.kind !== "queue"))),
     Number(Boolean(state.pending || state.request || state.retiredThreadIds?.length)),
-    state.pending?.readyAt ?? null, Number(Boolean((state.request && !state.request.revoked) || state.delivery || state.pending?.readyAt || (state.pending && !state.pending.awaitingTask))),
+    state.pending?.readyAt ?? null, Number(Boolean((state.request && !state.request.revoked) || state.delivery || state.queue?.length || state.pending?.readyAt || (state.pending && !state.pending.awaitingTask))),
     Number(Boolean(state.deleting?.error)), state.topicId && operations.length ? Math.min(...operations.map(op => op.dueAt)) : null,
     previewDue] as const;
 }
@@ -451,12 +464,12 @@ export class SqliteStore {
       WHERE access_work=1 AND unreadable=0 AND user_id NOT IN (${placeholders})`).all(...allowed) as DialogueRow[];
     return rows.map(addressOf);
   }
-  *scheduledDialogues(kind: "dialogue" | "preview"): Iterable<DialogueAddress & {dueAt: number}> {
+  *scheduledDialogues(kind: "dialogue" | "preview"): Iterable<DialogueAddress & {dueAt: number; waiting?: true}> {
     const field = kind === "dialogue" ? "due_at" : "preview_at";
-    const rows = this.db.prepare(`SELECT user_id,topic_id,${field} AS due_at FROM dialogues
+    const rows = this.db.prepare(`SELECT user_id,topic_id,busy,${field} AS due_at FROM dialogues
       WHERE ${field} IS NOT NULL AND unreadable=0 ORDER BY ${field},user_id,topic_id`)
-      .iterate() as Iterable<DialogueRow & {due_at: number}>;
-    for (const row of rows) yield {...addressOf(row), dueAt: row.due_at};
+      .iterate() as Iterable<DialogueRow & {due_at: number; busy: number}>;
+    for (const row of rows) yield {...addressOf(row), dueAt: row.due_at, ...(!row.busy && kind === "dialogue" ? {waiting: true as const} : {})};
   }
   incompleteDeletions(userId: number): number {
     return (this.db.prepare("SELECT count(*) AS total FROM dialogues WHERE user_id=? AND incomplete_delete=1")

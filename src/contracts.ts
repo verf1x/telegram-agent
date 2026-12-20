@@ -282,7 +282,7 @@ export interface ConfigSource {
 export interface Bot {
   /** Accept one Telegram update; request processing may continue after acceptance. */
   handleUpdate(update: TelegramUpdate): Promise<void>;
-  /** Recover interrupted work and saved deliveries; never rerun model requests. */
+  /** Schedule saved work without blocking polling. Uncertain turns require a user decision. */
   recover(): Promise<void>;
   /** Wait for all currently accepted processing and delivery work. */
   drain(): Promise<void>;

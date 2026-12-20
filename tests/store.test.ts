@@ -79,7 +79,7 @@ test('old pending operations resume around an unreadable dialogue and pick it up
     const store = new SqliteStore(path);
     const bot = createBot({store, config: {snapshot: () => ({valid: true, config})},
       telegram: telegram as TelegramTransport, engine: engine as ModelEngine});
-    try { await bot.recover(); }
+    try { await bot.recover(); await bot.drain(); }
     finally { await bot.shutdown(); store.close(); }
   }
   await recover();

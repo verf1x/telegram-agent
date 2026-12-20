@@ -13,6 +13,7 @@ import type {
   ModelInfo,
   OutgoingPart,
   SendOptions,
+  InlineKeyboard,
   TelegramMessage,
   TelegramTransport,
   TelegramUpdate,
@@ -43,7 +44,7 @@ interface Dependencies {
 }
 const REPEAT_CALLBACK = "repeat:";
 const CAPACITY = "Все места обработки заняты. Повторите запрос позже.";
-const REPEAT = "Обработка запроса прервалась. Пожалуйста, повторите запрос.";
+const REPEAT = "Обработка прервалась. Неизвестно, завершил ли Codex задание. Повторить его или перейти к следующему?";
 const OPEN_TOPIC = "Откройте или создайте тему в личном чате и отправьте запрос в ней. Каждая тема хранит отдельный диалог.";
 const BUSY =
   "Запрос ещё обрабатывается или доставляется. Дождитесь завершения и повторите сообщение.";
@@ -196,6 +197,11 @@ export class BotController implements Bot {
     }
     if (callback) {
       const data = callback.data;
+      if (data?.startsWith("queue:")) {
+        const answer = this.queueCallback(address, data, update.update_id);
+        this.control(() => this.deps.telegram.answerCallback(callback.id, answer, this.controlAbort.signal));
+        return;
+      }
       if (data?.startsWith(STOP_CALLBACK)) {
         const stopped = this.stopRequest(address, data.slice(STOP_CALLBACK.length), update.update_id);
         this.control(() => this.deps.telegram.answerCallback(callback.id, stopped ? "Задание остановлено" : "Задание уже завершилось", this.controlAbort.signal));
@@ -306,7 +312,7 @@ export class BotController implements Bot {
       this.control(() => this.command(command, state, config));
       return;
     }
-    if (this.busy(state)) {
+    if (state.deleting || state.reset || state.legacyBinding) {
       this.deps.store.accept(update.update_id, state);
       this.control(() => this.safeText(address, BUSY));
       return;
@@ -362,26 +368,72 @@ export class BotController implements Bot {
     config: BotConfig,
     updateId?: number,
   ): void {
-    const address = state;
-    if (this.busy(state)) return;
-    if (this.atCapacity(config)) {
-      if (state.pending) {
-        clearPendingPrompt(state.pending);
-      }
-      if (updateId === undefined) this.deps.store.put(state);
-      else this.deps.store.accept(updateId, state);
-      this.control(() => this.safeText(address, CAPACITY));
-      return;
-    }
-    state.latestTask = { sources, historyIndex: state.history.length };
-    state.request = {
+    const task = {
       id: randomUUID(),
+      sources,
       text: taskText(sources),
-      started: Date.now(),
       ...(state.pending?.refs.length ? {attachments: state.pending.refs, savedAttachments: state.pending.savedFiles ?? {}} : {}),
     };
     delete state.pending;
+    if (this.busy(state) || this.atCapacity(config)) {
+      delete state.clearQueueToken;
+      const position = (state.queue ??= []).push(task);
+      if (updateId === undefined) this.deps.store.put(state);
+      else this.deps.store.accept(updateId, state);
+      this.control(() => this.safeText(state, `Место в очереди: ${position}.`, false, {
+        inline_keyboard: [[
+          {text: "Отменить", callback_data: "queue:cancel:" + task.id},
+          {text: "Очистить очередь", callback_data: "queue:clear:" + task.id},
+        ]],
+      }));
+      return;
+    }
+    state.latestTask = { sources, historyIndex: state.history.length };
+    state.request = {...task, started: Date.now()};
     this.startRequest(state, config, updateId);
+  }
+  private queueCallback(address: DialogueAddress, data: string, updateId: number): string {
+    const state = this.deps.store.get(address);
+    const [, action, id] = data.split(":");
+    const queue = state.queue;
+    const index = queue?.findIndex(task => task.id === id) ?? -1;
+    let answer = "Кнопка устарела.";
+    const request = state.request;
+    if (request?.phase === "unknown" && id === request.id &&
+        (data === "queue:retry:" + id || data === "queue:skip:" + id)) {
+      if (action === "retry") {
+        state.request = {...request, id: randomUUID(), started: Date.now(), phase: "preparing"};
+        answer = "Повторю задание.";
+      } else {
+        this.hideFiles(state, Object.values(request.savedAttachments ?? {}));
+        if (!request.repeat) delete state.latestTask;
+        delete state.request;
+        answer = "Задание пропущено.";
+      }
+    } else if (queue?.length && id && data === `queue:${action}:${id}`) {
+      if (action === "cancel" && index >= 0) {
+        queue.splice(index, 1);
+        if (!queue.length) delete state.queue;
+        delete state.clearQueueToken;
+        answer = "Задание отменено.";
+      } else if (action === "clear" && index >= 0) {
+        const token = state.clearQueueToken = randomUUID();
+        this.deps.store.accept(updateId, state);
+        this.control(() => this.safeText(state, `Отменить все ожидающие задания (${queue.length})?`, false, {
+          inline_keyboard: [[
+            {text: "Да, очистить", callback_data: "queue:yes:" + token},
+            {text: "Оставить", callback_data: "queue:no:" + token},
+          ]],
+        }));
+        return "Подтвердите очистку очереди.";
+      } else if (id === state.clearQueueToken && (action === "yes" || action === "no")) {
+        if (action === "yes") delete state.queue;
+        delete state.clearQueueToken;
+        answer = action === "yes" ? "Очередь очищена." : "Очередь сохранена.";
+      }
+    }
+    this.deps.store.accept(updateId, state);
+    return answer;
   }
   private retryAttachments(state: DialogueState, config: BotConfig, updateId: number): void {
     const blocked = this.busy(state) || state.pending?.readyAt ? BUSY : this.atCapacity(config) ? CAPACITY : undefined;
@@ -458,6 +510,7 @@ export class BotController implements Bot {
     this.startRequest(state, config, updateId);
   }
   private startRequest(state: DialogueState, config: BotConfig, updateId?: number): void {
+    state.request!.phase = "preparing";
     if (state.userId === config.ownerId) this.invalidatePicker(state);
     if (updateId === undefined) this.deps.store.put(state);
     else this.deps.store.accept(updateId, state);
@@ -492,12 +545,6 @@ export class BotController implements Bot {
         const snapshot = this.deps.config.snapshot();
         const state = this.deps.store.get(address);
         if (!snapshot.valid || !this.allowed(userId, snapshot.config) || !state.pending) return;
-        if (this.busy(state)) {
-          clearPendingPrompt(state.pending);
-          this.deps.store.put(state);
-          this.control(() => this.safeText(address, BUSY));
-          return;
-        }
         const sources = pendingSources(state.pending);
         if (taskText(sources)) this.dispatch(state, sources, snapshot.config);
         else {
@@ -709,6 +756,9 @@ export class BotController implements Bot {
         visible ? visible.has(file.id) : !inactive.has(file.id));
       const availableIds = new Set(files.map(file => file.id));
       const inputFileIds = [...availableIds];
+      // From this commit on, a crash cannot prove that Codex did not receive the turn.
+      state.request!.phase = "running";
+      this.deps.store.put(state);
       const response = await this.abortable(this.deps.engine.run({
         requestId: request.id,
         userId,
@@ -867,13 +917,19 @@ export class BotController implements Bot {
     if (!request) return;
     const fileIds = request.fileIds ?? [];
     const imageIds = request.imageIds ?? [];
-    const retry = this.rememberAttachmentRetry(state);
+    const interrupted = message === REPEAT && !request.revoked;
+    const retry = !interrupted && this.rememberAttachmentRetry(state);
     if (request.repeat) this.hideFiles(state, [...fileIds, ...imageIds]);
-    else delete state.latestTask;
+    else if (!interrupted) delete state.latestTask;
     if (threadId && threadId !== state.threadId) {
       this.retireThread(state, threadId);
     }
-    delete state.request;
+    if (interrupted) {
+      request.phase = "unknown";
+      delete request.threadId;
+      delete request.fileIds;
+      delete request.imageIds;
+    } else delete state.request;
     if (!request.revoked) {
       const saved = imageIds.length ? this.deps.store.listFiles(state) : [];
       const deferredImages: string[] = [];
@@ -893,15 +949,16 @@ export class BotController implements Bot {
       const missing = imageIds.length > images.length + deferredImages.length ? " Часть сохранённых изображений недоступна." : "";
       state.delivery = {
         parts: [
-          { kind: "text", text: prefix + message + missing +
-            (retry ? " Чтобы повторить это задание с вложениями, отправьте /retry." : "") },
+          ...(!interrupted || prefix || missing ? [{ kind: "text" as const, text: prefix + (interrupted ? "" : message) + missing +
+            (retry ? " Чтобы повторить это задание с вложениями, отправьте /retry." : "") }] : []),
           ...attachmentWarnings(request).map(text => ({kind: "text" as const, text: "Вложение исключено. " + text})),
           ...formatAnswer({text: "", images}),
           ...recoveredFiles.map(id => ({kind: "file" as const, id})),
+          ...(interrupted ? [{kind: "text" as const, text: REPEAT}] : []),
         ],
         next: 0,
       };
-      this.armRepeat(state);
+      if (!interrupted) this.armRepeat(state);
     }
     this.deps.store.put(state);
   }
@@ -948,6 +1005,12 @@ export class BotController implements Bot {
       if (signal.aborted) abort();
     });
   }
+  private recoveryButtons(id: string): InlineKeyboard {
+    return {inline_keyboard: [[
+      {text: "Повторить", callback_data: "queue:retry:" + id},
+      {text: "Пропустить", callback_data: "queue:skip:" + id},
+    ]]};
+  }
   private async deliver(address: DialogueAddress): Promise<void> {
     const userId = address.userId;
     while (!this.closed) {
@@ -972,7 +1035,9 @@ export class BotController implements Bot {
       this.controllers.set(dialogueKey(address), controller);
       const options: SendOptions = { signal: controller.signal, message_thread_id: address.topicId };
       const task = state.latestTask;
-      if (delivery.buttonAt === delivery.next && task?.button) {
+      if (state.request?.phase === "unknown" && part.kind === "text" && part.text === REPEAT) {
+        options.reply_markup = this.recoveryButtons(state.request.id);
+      } else if (delivery.buttonAt === delivery.next && task?.button) {
         const text = taskText(task.sources);
         const edited = text !== state.history[task.historyIndex]?.text;
         options.reply_markup = { inline_keyboard: [[{
@@ -1066,6 +1131,7 @@ export class BotController implements Bot {
     address: DialogueAddress,
     text: string,
     diagnostic = false,
+    keyboard?: InlineKeyboard,
   ): Promise<void> {
     const userId = address.userId;
     const snapshot = this.deps.config.snapshot(),
@@ -1079,7 +1145,7 @@ export class BotController implements Bot {
       return;
     const preview = this.previews.get(dialogueKey(address));
     try {
-      await this.deps.telegram.sendText(userId, text, { signal: this.topicSignal(address), message_thread_id: address.topicId });
+      await this.deps.telegram.sendText(userId, text, { signal: this.topicSignal(address), message_thread_id: address.topicId, ...(keyboard ? {reply_markup: keyboard} : {}) });
       preview?.refresh();
     } catch {}
   }
@@ -1102,6 +1168,10 @@ export class BotController implements Bot {
         );
         break;
       case "status": {
+        if (state.request?.phase === "unknown") {
+          await this.safeText(state, REPEAT, false, this.recoveryButtons(state.request.id));
+          break;
+        }
         let text = !state.topicId ? OPEN_TOPIC : this.busy(state)
           ? "Запрос обрабатывается или доставляется."
           : "Ваш диалог готов к новому запросу.";
@@ -1114,6 +1184,7 @@ export class BotController implements Bot {
           }
           text += `\nАктивных запросов: ${this.busyCount()}/${config.maxConcurrentRequests}. Codex: ${health.available ? "доступен" : "недоступен"}.`;
         }
+        if (state.queue?.length) text += `\nВ очереди: ${state.queue.length}.`;
         const incomplete = this.deps.store.incompleteDeletions(state.userId);
         if (incomplete) text += `\nНезавершённых удалений: ${incomplete}. Полная очистка ещё не подтверждена; бот повторяет попытки.`;
         await this.safeText(address, text);
@@ -1406,7 +1477,13 @@ export class BotController implements Bot {
         clearPendingPrompt(state.pending);
         state.pending.awaitingTask = true;
       }
-      if (state.request) state.request.revoked = true;
+      delete state.queue;
+      delete state.clearQueueToken;
+      if (state.request && !this.controllers.has(dialogueKey(address))) {
+        if (state.request.threadId && state.request.threadId !== state.threadId)
+          this.retireThread(state, state.request.threadId);
+        delete state.request;
+      } else if (state.request) state.request.revoked = true;
       delete state.delivery;
       this.deps.store.put(state);
       if (!state.request || this.preparing.has(dialogueKey(address))) this.controllers.get(dialogueKey(address))?.abort();
@@ -1517,6 +1594,10 @@ export class BotController implements Bot {
       if (preview ? this.previews.has(key) || this.previewCleanups.has(key) : this.jobs.has(key)) continue;
       const due = Math.max(address.dueAt, retries.get(key) ?? 0);
       if (due > now) { next = Math.min(next, due); continue; }
+      if (address.waiting) {
+        const snapshot = this.deps.config.snapshot();
+        if (!snapshot.valid || this.atCapacity(snapshot.config)) continue;
+      }
       const failed = (error: unknown) => {
         if (error instanceof StoredDialogueError) { retries.delete(key); return; }
         if (!retries.has(key)) console.error("Не удалось выполнить фоновую операцию. Данные сохранены; повторим попытку.");
@@ -1552,6 +1633,23 @@ export class BotController implements Bot {
       case "delete": await this.deleteDialogue(address); break;
       case "reset": await this.reset(address); break;
       case "delivery": await this.deliver(address); break;
+      case "queue": {
+        const snapshot = this.deps.config.snapshot();
+        if (!snapshot.valid || !this.allowed(address.userId, snapshot.config)) return;
+        if (state.request?.phase === "preparing") {
+          await this.process(address, snapshot.config);
+          break;
+        }
+        delete state.clearQueueToken;
+        const {sources, ...task} = state.queue!.shift()!;
+        if (!state.queue!.length) delete state.queue;
+        state.latestTask = {sources, historyIndex: state.history.length};
+        state.request = {...task, started: Date.now(), phase: "preparing"};
+        this.invalidatePicker(state);
+        this.deps.store.put(state);
+        await this.process(address, snapshot.config);
+        break;
+      }
     }
   }
   private readSaved(address: DialogueAddress): DialogueState | undefined {
@@ -1561,7 +1659,8 @@ export class BotController implements Bot {
   async discardOfflineUpdates(updates: TelegramUpdate[]): Promise<void> {
     for (const update of updates) {
       if (update.update_id < this.deps.store.offset) continue;
-      if (update.message?.forum_topic_created || update.message?.forum_topic_edited) {
+      if (update.message?.forum_topic_created || update.message?.forum_topic_edited ||
+          update.callback_query?.data?.startsWith("queue:") || update.callback_query?.data?.startsWith(STOP_CALLBACK)) {
         await this.handleUpdate(update);
         continue;
       }
@@ -1598,13 +1697,17 @@ export class BotController implements Bot {
           kind: "text",
           text: "Бот был недоступен. Пожалуйста, повторите пропущенный запрос.",
         };
+        if (state.request && !state.delivery) {
+          this.deps.store.accept(update.update_id);
+          this.control(() => this.safeText(address, notice.text));
+          continue;
+        }
         if (state.delivery) state.delivery.parts.push(notice);
         else state.delivery = { parts: [notice], next: 0 };
         this.deps.store.accept(update.update_id, state);
       } else this.deps.store.accept(update.update_id);
     }
     this.resume();
-    await this.drainDialogues();
   }
   async recover(): Promise<void> {
     this.recovering = true;
@@ -1619,7 +1722,7 @@ export class BotController implements Bot {
             delete state.pending;
             this.deps.store.put(state);
           }
-          if (state.pending) {
+          if (state.pending && !state.pending.readyAt) {
             clearPendingPrompt(state.pending);
             if (!state.request && !state.delivery)
               state.delivery = { parts: [{ kind: "text", text: "Материалы сохранены. После перезапуска повторите текст задания." }], next: 0 };
@@ -1630,6 +1733,7 @@ export class BotController implements Bot {
               await this.finishStopped(state, state.request.id);
               continue;
             }
+            if (state.request.phase === "preparing" || state.request.phase === "unknown") continue;
             const threadId = state.request.threadId ?? (state.request.repeat ? undefined : state.threadId);
             this.failRequest(state, threadId, REPEAT);
           }
@@ -1643,7 +1747,6 @@ export class BotController implements Bot {
       this.recovering = false;
     }
     this.resume();
-    await this.drainDialogues();
   }
   private async drainDialogues(): Promise<void> {
     await Promise.resolve();

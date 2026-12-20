@@ -142,6 +142,7 @@ function fixture(t: any, openStore = (path: string) => new SqliteStore(path)) {
       store = openStore(join(dir, "db.sqlite"));
       bot = createBot({ config, store, engine, telegram });
       await bot.recover();
+      await bot.drain();
     },
   };
 }
@@ -198,7 +199,7 @@ test("topic notices restore the same Stop control when Telegram clears the visib
   await f.bot.handleUpdate(f.update(2, "another task"));
   await restored.promise;
   assert.deepEqual(drafts, [drafts[0], drafts[0]]);
-  assert.match(f.sent[0]!.text, /ещё обрабатывается/);
+  assert.match(f.sent[0]!.text, /Место в очереди/);
   finish.resolve();
   await f.bot.drain();
 });
@@ -556,9 +557,9 @@ test("one user remains busy until response delivery and other users continue", a
   const observed = [...f.sent];
   release();
   await f.bot.drain();
-  assert.ok(observed.some((x) => x.chatId === 2 && /дождитесь/i.test(x.text)));
+  assert.ok(observed.some((x) => x.chatId === 2 && /очереди/i.test(x.text)));
   assert.ok(observed.some((x) => x.chatId === 1 && x.text === "done"));
-  assert.equal(f.requests.filter((x) => x.userId === 2).length, 1);
+  assert.deepEqual(f.requests.filter(x => x.userId === 2).map(x => x.text), ["first", "second"]);
   release();
   await f.bot.drain();
 });
@@ -671,7 +672,7 @@ test("owner health diagnostics do not replace an active request or block other u
   finish();
   await f.bot.drain();
   assert.equal(delivered, true);
-  assert.deepEqual(f.requests.filter((request) => request.userId === 1).map((request) => request.text), ["owner request"]);
+  assert.deepEqual(f.requests.filter((request) => request.userId === 1).map((request) => request.text), ["owner request","must remain busy","still busy after status"]);
   assert.ok(f.sent.some((message) => /Запрос обрабатывается/.test(message.text)));
 });
 
@@ -710,11 +711,15 @@ test("restart never repeats an interrupted turn and rebuilds only committed dial
   await new Promise((r) => setTimeout(r, 5));
   await f.reopen();
   assert.match(f.sent.at(-1)!.text, /прервалась/);
+  const skip = queueButton(f,"Пропустить");
   f.engine.run = async (r) => {
     f.requests.push(r);
     return { text: "fresh answer", threadId: "fresh-thread", images: [] };
   };
   await f.bot.handleUpdate(f.update(2, "next"));
+  await f.bot.drain();
+  assert.equal(f.requests.length,2);
+  await f.bot.handleUpdate(repeatPress(f,skip));
   await f.bot.drain();
   const next = f.requests.at(-1);
   assert.equal(next.threadId, "thread-2");
@@ -1173,19 +1178,16 @@ test("revocation during download cancels the batch before the next file and pend
   assert.deepEqual(f.requests[1].attachments.map((a: any) => a.name), ["first.txt", "second.txt"]);
 });
 
-test("restart before album dispatch keeps files but requires the text task again", async (t) => {
+test("restart resumes a captioned album with all accepted files", async (t) => {
   const f = fixture(t);
   let downloads = 0;
   f.telegram.downloadFile = async () => { downloads++; return new Uint8Array(4); };
   await f.bot.handleUpdate(fileUpdate(f.update(2, ""), "first.txt", "Old task", "group"));
   await f.bot.handleUpdate(fileUpdate(f.update(2, ""), "second.txt", undefined, "group"));
   await f.reopen();
-  assert.equal(downloads, 0);
-  assert.equal(f.requests.length, 0);
-  assert.match(f.sent.at(-1)!.text, /повторите текст задания/i);
-  await f.bot.handleUpdate(f.update(2, "Repeated task"));
-  await f.bot.drain();
-  assert.equal(f.requests[0].text, "Repeated task");
+  assert.equal(downloads, 2);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.requests[0].text, "Old task");
   assert.deepEqual(f.requests[0].attachments.map((a: any) => a.name), ["first.txt", "second.txt"]);
 });
 
@@ -1251,6 +1253,7 @@ test("offline photos and documents receive a repeat notice without downloads or 
   delete photo.message!.text;
   photo.message!.photo = [{ file_id: "photo", width: 800, height: 600 }];
   await f.bot.discardOfflineUpdates([outsider, photo, fileUpdate(f.update(1, ""))]);
+  await f.bot.drain();
   assert.equal(downloads, 0);
   assert.equal(f.requests.length, 0);
   assert.deepEqual(f.sent.map((m) => m.chatId).sort(), [1, 2]);
@@ -1319,7 +1322,7 @@ test("the largest photo is analyzed as an image and a caption starting with slas
   assert.equal(f.requests[0].attachments[0].photo, true);
 });
 
-test("a busy user's new files are rejected without download or inclusion in a later task", async (t) => {
+test("a busy user's new files belong only to their queued task", async (t) => {
   const f = fixture(t);
   const downloads: string[] = [];
   f.telegram.downloadFile = async (id) => { downloads.push(id); return new Uint8Array(4); };
@@ -1328,14 +1331,15 @@ test("a busy user's new files are rejected without download or inclusion in a la
   await f.bot.handleUpdate(f.update(2, "Running task"));
   await new Promise((resolve) => setTimeout(resolve, 5));
   await f.bot.handleUpdate(fileUpdate(f.update(2, ""), "rejected.txt", "Another task"));
+  assert.deepEqual(downloads, []);
   finish({ text: "done", threadId: "busy-thread", images: [] });
-  await f.bot.drain();
   f.engine.run = async (request) => { f.requests.push(request); return { text: "ok", threadId: "busy-thread", images: [] }; };
   await f.bot.handleUpdate(f.update(2, "Next task"));
   await f.bot.drain();
-  assert.deepEqual(downloads, []);
+  assert.deepEqual(downloads, ["rejected.txt"]);
+  assert.equal(f.requests[1].attachments[0].name,"rejected.txt");
   assert.equal(f.requests.at(-1).attachments, undefined);
-  assert.ok(f.sent.some((m) => /Дождитесь/i.test(m.text)));
+  assert.ok(f.sent.some(m => /очереди/i.test(m.text)));
 });
 
 test("the request deadline also bounds an unresponsive attachment download", async (t) => {
@@ -1402,15 +1406,10 @@ test("a pre-upgrade interrupted attachment task retries with its saved original"
   f.store.put({...address, history: [], pending: {refs, savedFiles: {"old-upload": alreadySaved.id}},
     request: {id: "old-job", text: "Read", started: Date.now(), attachments: refs}});
   await f.reopen();
-  assert.match(f.sent.at(-1)!.text, /\/retry/);
-
-  await f.bot.handleUpdate(f.update(2, "Привет"));
+  await f.bot.handleUpdate(repeatPress(f, queueButton(f,"Повторить")));
   await f.bot.drain();
-  assert.deepEqual(f.requests[0].files, []);
-  await f.bot.handleUpdate(f.update(2, "/retry"));
-  await f.bot.drain();
-  assert.equal(f.requests[1].text, "Read");
-  assert.equal(f.requests[1].attachments[0].originalFileId, alreadySaved.id);
+  assert.equal(f.requests[0].text, "Read");
+  assert.equal(f.requests[0].attachments[0].originalFileId, alreadySaved.id);
 });
 
 test("a malformed saved attachment request leaves neighboring topics available after restart", async t => {
@@ -1460,7 +1459,7 @@ test("a model attachment error can be retried explicitly after switching models"
   assert.equal(f.requests[0].attachments[0].name, "notes.txt");
 });
 
-test("a captioned album rejected by the global capacity limit never becomes an implicit request queue", async (t) => {
+test("a captioned album waits until a global slot becomes available", async (t) => {
   const f = fixture(t);
   f.writeConfig(f.configText("2", "MAX_CONCURRENT_REQUESTS=1"));
   await new Promise((resolve) => setTimeout(resolve, 60));
@@ -1475,16 +1474,12 @@ test("a captioned album rejected by the global capacity limit never becomes an i
   await new Promise((resolve) => setTimeout(resolve, 5));
   await f.bot.handleUpdate(fileUpdate(f.update(2, ""), "waiting.txt", "Caption task", "full"));
   await new Promise((resolve) => setTimeout(resolve, 1550));
+  assert.equal(f.requests.length, 1);
+  assert.ok(f.sent.some(m => m.chatId === 2 && /очереди/i.test(m.text)));
+  f.engine.run = original;
   finish({ text: "done", threadId: "owner-thread", images: [] });
   await f.bot.drain();
-  f.engine.run = original;
-  await new Promise((resolve) => setTimeout(resolve, 300));
-  await f.bot.drain();
-  assert.equal(f.requests.length, 1);
-  assert.ok(f.sent.some((m) => m.chatId === 2 && /заняты|Повторите/i.test(m.text)));
-  await f.bot.handleUpdate(f.update(2, "Explicit repeated task"));
-  await f.bot.drain();
-  assert.equal(f.requests[1].text, "Explicit repeated task");
+  assert.equal(f.requests[1].text, "Caption task");
   assert.equal(f.requests[1].attachments[0].name, "waiting.txt");
 });
 
@@ -1500,12 +1495,12 @@ test('topics of one user run concurrently with separate history, outboxes and bu
   const topic=(text:string,id:number)=>{const u=f.update(2,text);u.message!.message_thread_id=id;return u;};
   await f.bot.handleUpdate(topic('work',11));
   await f.bot.handleUpdate(topic('study',12));
-  await f.bot.handleUpdate(topic('reject',11));
+  await f.bot.handleUpdate(topic('waiting',11));
   await new Promise(r=>setImmediate(r));
   assert.equal(f.requests.length,2);
   assert.equal(f.requests.find(r=>r.text==='study').topicId,12);
   finish(); await f.bot.drain();
-  assert.deepEqual(f.sent.filter(s=>s.part).map(s=>[s.options.message_thread_id,s.text]).sort(),[[11,'answer work'],[12,'answer study']]);
+  assert.deepEqual(f.sent.filter(s=>s.part).map(s=>[s.options.message_thread_id,s.text]).sort(),[[11,'answer waiting'],[11,'answer work'],[12,'answer study']]);
   await f.reopen();
   await f.bot.handleUpdate(topic('continue',12));await f.bot.drain();
   assert.equal(f.requests.at(-1).threadId,'topic-12');
@@ -1574,6 +1569,7 @@ test('legacy migration preserves pending materials and outbox without duplicatin
   f.engine.bindLegacyThread=async(id,address)=>{bound.push(`${id}:${address.topicId}`);};
   f.store.put({userId:2,threadId:'old',history:[{role:'user',text:'old fact'}],pending:{refs:[{fileId:'file',name:'x',mime:'text/plain',source:'document'}],captions:[]},delivery:{parts:[{kind:'text',text:'remaining answer'}],next:0}});
   await f.bot.recover();
+  await f.bot.drain();
   assert.equal(created,1);
   assert.deepEqual(bound,['old:77']);
   assert.equal(f.store.get(2,77).history[0]?.text,'old fact');
@@ -1593,7 +1589,7 @@ test('ambiguous topic creation waits across restart and adopts its service event
   const f=fixture(t);let created=0;
   f.telegram.createTopic=async()=>{created++;throw new Error('response lost');};
   f.store.put({userId:2,history:[{role:'user',text:'old fact'}]});
-  await f.bot.recover();await f.reopen();
+  await f.bot.recover();await f.bot.drain();await f.reopen();
   assert.equal(created,1);
   assert.equal(f.store.get(2).history[0]?.text,'old fact');
   const event=f.update(2,'');event.message!.message_thread_id=77;event.message!.forum_topic_created={name:'Предыдущий диалог'};
@@ -2453,9 +2449,9 @@ test("recovery delivers a saved partial image and keeps the active context witho
   await f.bot.handleUpdate(repeatPress(f, button));
   await f.reopen();
   assert.equal(f.requests.length, 2);
-  assert.equal(f.sent.at(-1)!.part?.kind, "image");
-  assert.equal(f.sent.at(-1)!.text, "partial.png");
-  assert.notEqual(repeatButton(f), button);
+  assert.equal(f.sent.at(-2)!.part?.kind, "image");
+  assert.equal(f.sent.at(-2)!.text, "partial.png");
+  await f.bot.handleUpdate(repeatPress(f,queueButton(f,"Пропустить")));
   f.engine.run = run;
   await f.bot.handleUpdate(f.update(2, "continue"));
   await f.bot.drain();
@@ -2710,4 +2706,205 @@ test('large PNG delivery uses a disk-backed document instead of an inline outbox
   await f.bot.handleUpdate(f.update(2,'generate'));
   await f.bot.drain();
   assert.deepEqual(sent,['large.png']);
+});
+
+test("dialogue queue accepts updates once and starts tasks in order after delivery", async t => {
+  const f = fixture(t);
+  const gate = Promise.withResolvers<void>();
+  const send = f.telegram.sendPart;
+  f.telegram.sendPart = async (...args) => { await gate.promise; return send(...args); };
+  await f.bot.handleUpdate(f.update(2,"A"));
+  const second = f.update(2,"B");
+  await f.bot.handleUpdate(second);
+  await f.bot.handleUpdate(second);
+  await f.bot.handleUpdate(f.update(2,"C"));
+  assert.deepEqual(f.requests.map(r => r.text), ["A"]);
+  gate.resolve();
+  await f.bot.drain();
+  assert.deepEqual(f.requests.map(r => r.text), ["A","B","C"]);
+  assert.deepEqual(f.sent.filter(m => !m.part).map(m => m.text), ["Место в очереди: 1.", "Место в очереди: 2."]);
+  assert.equal(f.requests[2].history.length, 4);
+});
+
+function queueButton(f: ReturnType<typeof fixture>, label: string) {
+  const button = f.sent.flatMap(m => m.options?.reply_markup?.inline_keyboard.flat() ?? [])
+    .findLast(b => b.text === label);
+  assert.ok(button, label);
+  return button.callback_data as string;
+}
+
+test("dialogue queue scopes cancellation and confirmation to the current topic and waiting tasks", async t => {
+  const f = fixture(t);
+  const gate = Promise.withResolvers<void>();
+  const run = f.engine.run;
+  f.engine.run = async r => { await gate.promise; return run(r); };
+  const send = (text:string) => f.bot.handleUpdate(f.update(2,text));
+  const press = (data:string, topic=10) => f.bot.handleUpdate(repeatPress(f,data,2,topic));
+  await send("active");
+  await send("keep");
+  const keep = queueButton(f,"Отменить");
+  await press(keep,11);
+  await send("cancel");
+  const cancel = queueButton(f,"Отменить");
+  await press(cancel);
+  await press(cancel);
+  await send("third");
+  await press(queueButton(f,"Очистить очередь"));
+  const stale = queueButton(f,"Да, очистить");
+  await send("fourth");
+  await press(stale);
+  assert.equal(f.store.get(2,10).queue?.length,3);
+  await press(queueButton(f,"Очистить очередь"));
+  const yes = queueButton(f,"Да, очистить");
+  await press(yes);
+  await send("last");
+  await press(yes);
+  gate.resolve();
+  await f.bot.drain();
+  assert.deepEqual(f.requests.map(r => r.text),["active","last"]);
+});
+
+test("dialogue queue resumes preparation once and pauses only the uncertain turn across two restarts", async t => {
+  const f = fixture(t, openLocalStore);
+  const started = Promise.withResolvers<void>();
+  const downloads:string[] = [];
+  f.telegram.downloadFile = async id => {
+    downloads.push(id);
+    if (downloads.length === 2) { started.resolve(); return new Promise(() => {}); }
+    return Buffer.from(id);
+  };
+  await f.bot.handleUpdate(fileUpdate(f.update(2,""),"first"));
+  await f.bot.handleUpdate(fileUpdate(f.update(2,""),"second","read"));
+  await started.promise;
+  await f.bot.handleUpdate(f.update(2,"later"));
+  await f.reopen();
+  assert.deepEqual(downloads,["first","second","second"]);
+  assert.deepEqual(f.requests.map(r => r.text),["read","later"]);
+  const run = f.engine.run;
+  const running = Promise.withResolvers<void>();
+  f.engine.run = async r => { await r.onThread("thread-2"); running.resolve(); return new Promise(() => {}); };
+  await f.bot.handleUpdate(fileUpdate(f.update(2,""),"saved","uncertain"));
+  await running.promise;
+  const last = f.update(2,"last");
+  await f.bot.handleUpdate(last);
+  await f.reopen();
+  const retry = queueButton(f,"Повторить");
+  const skip = queueButton(f,"Пропустить");
+  f.engine.run = run;
+  await f.reopen();
+  await f.bot.handleUpdate(last);
+  const other = f.update(2,"other");
+  other.message!.message_thread_id = 11;
+  await f.bot.handleUpdate(other);
+  await f.bot.handleUpdate(repeatPress(f,retry,2,11));
+  await f.bot.drain();
+  assert.deepEqual(f.requests.map(r => r.text),["read","later","other"]);
+  await f.bot.handleUpdate(repeatPress(f,retry));
+  await f.bot.handleUpdate(repeatPress(f,retry));
+  await f.bot.handleUpdate(repeatPress(f,skip));
+  await f.bot.drain();
+  assert.deepEqual(f.requests.map(r => r.text),["read","later","other","uncertain","last"]);
+  assert.equal(originalText(f.requests[3]), "saved");
+  assert.deepEqual(downloads,["first","second","second","saved"]);
+});
+
+test("recovery returns to polling while a saved queue is running and Stop advances exactly once", {timeout:3000}, async t => {
+  const f = fixture(t);
+  const draft = Promise.withResolvers<number>();
+  const late = Promise.withResolvers<void>();
+  f.telegram.sendDraft = async (_,id) => { draft.resolve(id); };
+  const run = f.engine.run;
+  f.engine.run = async r => {
+    if (r.text !== "slow") return run(r);
+    f.requests.push(r);
+    await late.promise;
+    return {text:"late",threadId:"old",images:[]};
+  };
+  f.store.put({userId:2,topicId:10,history:[],queue:["slow","next"].map(text => ({text,id:text,sources:[{text}]}))});
+  const recovering = f.bot.recover();
+  const id = await draft.promise;
+  const polling = await Promise.race([recovering.then(() => true), new Promise(resolve => setImmediate(() => resolve(false)))]);
+  const stop = () => f.bot.handleUpdate({update_id:f.update(2,"").update_id,stopped_message_generation:{
+    chat:{id:2,type:"private"},message_thread_id:10,draft_id:id,
+  }});
+  await stop();
+  await stop();
+  late.resolve();
+  await f.bot.drain();
+  assert.equal(polling,true);
+  assert.deepEqual(f.requests.map(r => r.text),["slow","next"]);
+  assert.deepEqual(f.sent.filter(m => m.part).map(m => m.text),["answer next"]);
+});
+
+test("dialogue queue survives delivery failure and restart without repeating completed work", async t => {
+  const f = fixture(t);
+  const send = f.telegram.sendPart;
+  f.telegram.sendPart = async () => { throw new Error("offline"); };
+  await f.bot.handleUpdate(f.update(2,"done"));
+  await f.bot.handleUpdate(f.update(2,"after delivery"));
+  await f.bot.drain();
+  assert.deepEqual(f.requests.map(r => r.text),["done"]);
+  f.telegram.sendPart = send;
+  await f.reopen();
+  await new Promise(resolve => setTimeout(resolve,1100));
+  await f.bot.drain();
+  assert.deepEqual(f.requests.map(r => r.text),["done","after delivery"]);
+  assert.deepEqual(f.sent.filter(m => m.part).map(m => m.text),["answer done","answer after delivery"]);
+});
+
+test("dialogue queue drops waiting tasks on reset, confirmed delete or revoked access", async t => {
+  for (const action of ["new","delete","revoke"]) {
+    const f = fixture(t);
+    const late = Promise.withResolvers<void>();
+    const run = f.engine.run;
+    f.engine.run = async r => {
+      f.requests.push(r);
+      await late.promise;
+      return {text:"late",threadId:"old",images:[]};
+    };
+    await f.bot.handleUpdate(f.update(2,"active"));
+    await f.bot.handleUpdate(f.update(2,"queued"));
+    const cancel = queueButton(f,"Отменить");
+    if (action === "revoke") {
+      f.writeConfig(f.configText(""));
+      await new Promise(resolve => setImmediate(resolve));
+    } else {
+      await f.bot.handleUpdate(f.update(2,"/"+action));
+      if (action === "delete") {
+        assert.equal(f.store.get(2,10).queue?.length,1);
+        const confirm = f.sent.at(-1)!.options.reply_markup.inline_keyboard[0][0].callback_data;
+        await f.bot.handleUpdate(repeatPress(f,confirm));
+      }
+    }
+    late.resolve();
+    await f.bot.drain();
+    f.writeConfig(f.configText());
+    f.engine.run = run;
+    await f.reopen();
+    await f.bot.handleUpdate(repeatPress(f,cancel));
+    await f.bot.handleUpdate(f.update(2,"fresh"));
+    await f.bot.drain();
+    assert.deepEqual(f.requests.map(r => r.text),["active","fresh"],action);
+    assert.ok(!f.sent.some(m => m.text === "late"));
+  }
+});
+
+test("dialogue queue recovers a committed stop and never polls a paused topic", async t => {
+  const f = fixture(t);
+  const queue = [{id:"waiting",sources:[{text:"next"}],text:"next"}];
+  f.store.put({userId:2,topicId:10,history:[],queue,request:{id:"old",started:1,text:"old",stopped:true}});
+  f.store.put({userId:2,topicId:11,history:[],queue,request:{id:"unknown",started:1,text:"other"}});
+  await f.reopen();
+  assert.deepEqual(f.requests.map(r => r.text),["next"]);
+  const scheduled = t.mock.method(f.store,"scheduledDialogues");
+  const all = t.mock.method(f.store,"all");
+  await new Promise(resolve => setTimeout(resolve,600));
+  assert.equal(scheduled.mock.callCount(),0);
+  assert.equal(all.mock.callCount(),0);
+  f.writeConfig(f.configText(""));
+  await f.bot.drain();
+  f.writeConfig(f.configText());
+  await f.bot.handleUpdate(repeatPress(f,queueButton(f,"Повторить"),2,11));
+  await f.bot.drain();
+  assert.equal(f.requests.length,1);
 });
