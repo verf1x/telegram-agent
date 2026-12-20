@@ -117,8 +117,10 @@ exec "${binary}" "$@" -c 'model_provider="fixture"' -c 'model_providers.fixture=
     const files=['pdf','zip','xlsx','txt','jpg'].map(ext=>({id:randomUUID(),name:'sample.'+ext,
       mime:ext==='jpg'?'image/jpeg':'application/octet-stream',size:0}));
     const paths=files.map(file=>file.id+file.name.slice(6));
+    const security=JSON.parse(execFileSync('docker',['info','--format','{{json .SecurityOptions}}'],{encoding:'utf8'}));
+    const owner=security.includes('name=rootless')?'0:0':process.getuid!()+':'+process.getgid!();
     execFileSync('docker',['run','--rm','--pull=never','--network','none','--read-only','--cap-drop=ALL',
-      '--user',process.getuid!()+':'+process.getgid!(),'--mount','type=bind,src='+originals+',dst=/work',
+      '--user',owner,'--mount','type=bind,src='+originals+',dst=/work',
       '--tmpfs','/tmp:rw,noexec,nosuid,nodev,size=64m',process.env.VERFIX_FILES_IMAGE??'verfix-files:1',
       'python','-I','-c',script,'create',...paths]);
     const bytes=paths.map(path=>readFileSync(join(originals,path)));
