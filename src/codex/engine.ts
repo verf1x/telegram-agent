@@ -15,7 +15,7 @@ import {
 } from '../contracts.ts';
 import {ActiveWorkspaces} from '../files/active.ts';
 import {connectEnvironment} from './bridge.ts';
-import { Rpc, rejectedPhoto } from './rpc.ts';
+import { InvalidParamsError, Rpc, rejectedPhoto } from './rpc.ts';
 import { IsolatedWorkspace } from '../files/workspace.ts';
 import { nativePng } from './images.ts';
 import { materialName } from '../files/payloads.ts';
@@ -587,7 +587,9 @@ export class CodexEngine implements ModelEngine {
         try {
           const result=await connection.request('turn/steer',{threadId:nativeId,expectedTurnId,input});
           return result?.turnId===expectedTurnId?'accepted':'unknown';
-        } catch { return 'unknown'; }
+        } catch (error) {
+          return error instanceof InvalidParamsError ? 'unavailable' : 'unknown';
+        }
       });
       const turn=await completed;
       await Promise.allSettled(exportsPending);

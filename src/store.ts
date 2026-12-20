@@ -35,6 +35,10 @@ export interface QueuedTask extends AttachmentTask {
   sources: TaskSource[];
 }
 
+export function isSteerPending(task: QueuedTask): boolean {
+  return task.steer === "waiting" || task.steer === "sending";
+}
+
 export interface DialogueState extends DialogueAddress {
   autoNameTopic?: true;
   migration?: { phase: "creating" | "retry" };
@@ -204,7 +208,7 @@ function dialogueMetadata(state: DialogueState) {
   }
   const running = state.request && state.request.phase !== "unknown" && state.request.phase !== "preparing";
   return [state.username ?? null, Number(Boolean(running || operations.some(op => op.kind !== "queue"))),
-    Number(Boolean(state.pending || state.request || state.retiredThreadIds?.length || state.queue?.some(task => task.noticePending || task.steer === "sending" || task.steer === "waiting"))),
+    Number(Boolean(state.pending || state.request || state.retiredThreadIds?.length || state.queue?.some(task => task.noticePending || isSteerPending(task)))),
     state.pending?.readyAt ?? null, Number(Boolean((state.request && !state.request.revoked) || state.delivery || state.queue?.length || state.pending?.readyAt || (state.pending && !state.pending.awaitingTask))),
     Number(Boolean(state.deleting?.error)), state.topicId && operations.length ? Math.min(...operations.map(op => op.dueAt)) : null,
     previewDue] as const;

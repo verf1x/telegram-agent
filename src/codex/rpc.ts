@@ -1,6 +1,8 @@
 import { PhotoInputError } from '../contracts.ts';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 
+export class InvalidParamsError extends Error {}
+
 type Frame = {id?:number|string;method?:string;params?:any;result?:any;error?:unknown};
 // Never expose provider diagnostics, which may contain URLs or private input.
 export function rejectedPhoto(error:unknown):PhotoInputError|undefined {
@@ -42,7 +44,8 @@ export class Rpc {
           this.pending.delete(frame.id);clearTimeout(wait.timer);
           if(frame.error) {
             const photoError=wait.imageInput ? rejectedPhoto(frame.error) : undefined;
-            wait.reject(photoError??new Error('Codex request failed'));
+            const Invalid = (frame.error as {code?:unknown}).code === -32602 ? InvalidParamsError : Error;
+            wait.reject(photoError??new Invalid('Codex request failed'));
           }else wait.resolve(frame.result);
         }catch{this.stop();return;}
       }

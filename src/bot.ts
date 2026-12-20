@@ -37,9 +37,21 @@ import { BROADCAST_CALLBACK, BROADCAST_COMMAND, BroadcastController } from "./br
 import { formatAnswer, formatText } from "./telegram/format.ts";
 import { DraftRateLimit, RequestPreview, STOP_CALLBACK } from "./telegram/preview.ts";
 import { TelegramError, UnconfirmedDocument } from "./telegram/transport.ts";
-import { dialogueOperations, SqliteStore, StoredDialogueError, StoredFileUnavailableError } from "./store.ts";
+import { dialogueOperations, isSteerPending, SqliteStore, StoredDialogueError, StoredFileUnavailableError } from "./store.ts";
 import type { AttachmentTask, DialogueState, QueuedTask, TaskSource } from "./store.ts";
 import { DEFAULT_TOPIC_TITLE, GENERIC_TOPIC_TITLE, safeTopicTitle, topicTitleInput } from "./topic-title.ts";
+interface ActiveTurn {
+  steer: Steer;
+  files: DialogueFile[];
+  config: BotConfig;
+  pending: Set<Promise<void>>;
+}
+
+function preparedAttachment(ref: AttachmentRef, id: string, workspaceOnly = false): PreparedAttachment {
+  return {name: ref.name, originalFileId: id, text: "", images: [],
+    ...(ref.source === "photo" && !workspaceOnly ? {photo: true} : {})};
+}
+
 interface Dependencies {
   config: ConfigSource;
   store: SqliteStore;
@@ -86,7 +98,7 @@ export class BotController implements Bot {
   private readonly topicControls = new Map<string, AbortController>();
   private readonly topicTitles = new Map<string, AbortController>();
   // At most one background naming turn, outside the slots reserved for user requests.
-  private turns = new Map<string, {steer: Steer; files: DialogueFile[]; config: BotConfig}>();
+  private turns = new Map<string, ActiveTurn>();
   private topicTitleQueue = Promise.resolve();
   private readonly preparing = new Set<string>();
   private readonly controllers = new Map<string, AbortController>();
@@ -411,7 +423,7 @@ export class BotController implements Bot {
     const index = queue?.findIndex(task => task.id === id) ?? -1;
     const item = queue?.[index];
     if (!item) return;
-    const pending = item.steer === "waiting" || item.steer === "sending";
+    const pending = isSteerPending(item);
     const choice = item.steer === "unknown" || item.steer === "separate";
     const text = item.steer === "unknown" ? "Неизвестно, принял ли Codex уточнение. Если отправить отдельно, оно может повториться."
       : choice ? "Не удалось уточнить исходное задание. Отправить сообщение отдельно?"
@@ -458,56 +470,60 @@ export class BotController implements Bot {
       if (task.targetRequestId !== requestId || task.steer !== "waiting") continue;
       task.steer = "sending";
       this.deps.store.put(state);
-      this.control(async () => {
-        let outcome: Awaited<ReturnType<Steer>>;
-        try {
-          const attachments: PreparedAttachment[] = [];
-          for (const ref of task.attachments ?? []) {
-            const saved = task.savedAttachments;
-            const id = await this.loadAttachment(address, requestId, task.id, ref,
-              saved && Object.hasOwn(saved, ref.fileId) ? saved[ref.fileId] : undefined, turn.config, signal);
-            attachments.push({name:ref.name, originalFileId:id, text:"", images:[],
-              ...(ref.source === "photo" ? {photo:true} : {})});
-          }
-          this.ensureActive(address, requestId, signal);
-          const ids = new Set(attachments.map(a => a.originalFileId));
-          const files = ids.size ? this.deps.store.listFiles(address).filter(file => ids.has(file.id)) : [];
-          if (files.length !== ids.size) throw new StoredFileUnavailableError();
-          if (files.length) {
-            turn.files.push(...files);
-            this.deps.store.workspace(address, requestId, turn.files);
-          }
-          outcome = await this.abortable(turn.steer({text: task.text, attachments, files,
-            readFile: id => {
-              if (!ids.has(id)) throw new StoredFileUnavailableError();
-              return this.deps.store.readFile(address, id);
-            },
-          }), signal).catch(() => "unknown" as const);
-        } catch { outcome = "unavailable"; }
-        if (this.closed) return;
-        const current = this.deps.store.get(address);
-        const item = current.queue?.find(q => q.id === task.id);
-        if (item?.steer !== "sending") return;
-        if (outcome === "accepted") {
-          if (current.request?.id === requestId) {
-            current.request.text += "\n\n" + task.text;
-            current.latestTask?.sources.push(...task.sources);
-            if (item.attachments?.length) {
-              (current.request.attachments ??= []).push(...item.attachments);
-              current.request.savedAttachments = {...current.request.savedAttachments, ...item.savedAttachments};
-            }
-          }
-          current.queue = current.queue!.filter(q => q !== item);
-          if (!current.queue.length) delete current.queue;
-          this.deps.store.put(current);
-          await this.safeText(address, "Codex принял уточнение.");
-        } else {
-          item.steer = outcome === "unknown" ? "unknown" : "separate";
-          item.noticePending = true;
-          this.deps.store.put(current);
-          await this.queueNotice(address, item.id);
+      const job = this.transferClarification(address, task, requestId, turn, signal);
+      turn.pending.add(job);
+      this.control(() => job.finally(() => turn.pending.delete(job)));
+    }
+  }
+
+  private async transferClarification(address: DialogueAddress, task: QueuedTask, requestId: string,
+    turn: ActiveTurn, signal: AbortSignal): Promise<void> {
+    let outcome: Awaited<ReturnType<Steer>>;
+    try {
+      const attachments: PreparedAttachment[] = [];
+      for (const ref of task.attachments ?? []) {
+        const saved = task.savedAttachments;
+        const id = await this.loadAttachment(address, requestId, task.id, ref,
+          saved && Object.hasOwn(saved, ref.fileId) ? saved[ref.fileId] : undefined, turn.config, signal);
+        attachments.push(preparedAttachment(ref, id));
+      }
+      this.ensureActive(address, requestId, signal);
+      const ids = new Set(attachments.map(a => a.originalFileId));
+      const files = ids.size ? this.deps.store.listFiles(address).filter(file => ids.has(file.id)) : [];
+      if (files.length !== ids.size) throw new StoredFileUnavailableError();
+      if (files.length) {
+        turn.files.push(...files);
+        this.deps.store.workspace(address, requestId, turn.files);
+      }
+      outcome = await this.abortable(turn.steer({text: task.text, attachments, files,
+        readFile: id => {
+          if (!ids.has(id)) throw new StoredFileUnavailableError();
+          return this.deps.store.readFile(address, id);
+        },
+      }), signal).catch(() => "unknown" as const);
+    } catch { outcome = "unavailable"; }
+    if (this.closed) return;
+    const current = this.deps.store.get(address);
+    const item = current.queue?.find(q => q.id === task.id);
+    if (item?.steer !== "sending") return;
+    if (outcome === "accepted") {
+      if (current.request?.id === requestId) {
+        current.request.text += "\n\n" + task.text;
+        current.latestTask?.sources.push(...task.sources);
+        if (item.attachments?.length) {
+          (current.request.attachments ??= []).push(...item.attachments);
+          current.request.savedAttachments = {...current.request.savedAttachments, ...item.savedAttachments};
         }
-      });
+      }
+      current.queue = current.queue!.filter(q => q !== item);
+      if (!current.queue.length) delete current.queue;
+      this.deps.store.put(current);
+      this.control(() => this.safeText(address, "Codex принял уточнение."));
+    } else {
+      item.steer = outcome === "unknown" ? "unknown" : "separate";
+      item.noticePending = true;
+      this.deps.store.put(current);
+      this.control(() => this.queueNotice(address, item.id));
     }
   }
 
@@ -537,7 +553,7 @@ export class BotController implements Bot {
       }
     } else if (queue?.length && id && data === `queue:${action}:${id}`) {
       const task = queue[index];
-      const transmitting = queue.some(q => q.steer === "sending" || q.steer === "waiting");
+      const transmitting = queue.some(isSteerPending);
       if (action === "steer" && task?.targetRequestId && !task.steer) {
         const active = request?.id === task.targetRequestId && !request.stopped && !request.revoked && request.phase !== "unknown";
         task.steer = active ? "waiting" : "separate";
@@ -553,7 +569,7 @@ export class BotController implements Bot {
         delete task.targetRequestId;
         delete task.noticePending;
         answer = "Задание в очереди.";
-      } else if (action === "cancel" && task && task.steer !== "waiting" && task.steer !== "sending") {
+      } else if (action === "cancel" && task && !isSteerPending(task)) {
         this.hideFiles(state, Object.values(task.savedAttachments ?? {}));
         queue.splice(index, 1);
         if (!queue.length) delete state.queue;
@@ -876,7 +892,7 @@ export class BotController implements Bot {
             const name = ref.name;
             const id = await this.loadAttachment(address, request.id, request.id, ref, savedId, config, controller.signal);
             materials.push({id,name});
-            attachments.push({name,text:"",images:[],originalFileId:id,...(ref.source === "photo" && !request.workspacePhotosOnly ? {photo:true} : {})});
+            attachments.push(preparedAttachment(ref, id, request.workspacePhotosOnly));
           } catch (error) {
             const reason = error instanceof StoredFileUnavailableError ? "Сохранённая копия недоступна. Пришлите файл заново."
               : error instanceof AttachmentFileError ? error.message : undefined;
@@ -917,7 +933,7 @@ export class BotController implements Bot {
         requestId: request.id,
         onTurn: steer => {
           this.ensureActive(address, request.id, controller.signal);
-          this.turns.set(request.id, {steer, files:[...files], config});
+          this.turns.set(request.id, {steer, files:[...files], config, pending:new Set()});
           this.sendWaiting(address, request.id);
         },
         userId,
@@ -959,6 +975,12 @@ export class BotController implements Bot {
           }
         },
       }), controller.signal);
+      // A completion frame can precede the acknowledgement. Freeze the set
+      // before saving history so a late click cannot join the completed turn.
+      const turn = this.turns.get(request.id);
+      this.turns.delete(request.id);
+      if (turn?.pending.size) await Promise.allSettled(turn.pending);
+      if (this.closed) return;
       const current = this.deps.store.get(address);
       if (current.request?.id !== request.id) return;
       if (current.request.stopped) throw new RequestStopped();
@@ -969,9 +991,7 @@ export class BotController implements Bot {
         if (!id) continue;
         inputFileIds.push(id);
         incoming.materials = [...(incoming.materials ?? []), {id, name:ref.name}];
-        incoming.attachments = [...(incoming.attachments ?? []), {
-          name:ref.name, originalFileId:id, text:"", images:[], ...(ref.source === "photo" ? {photo:true} : {}),
-        }];
+        incoming.attachments = [...(incoming.attachments ?? []), preparedAttachment(ref, id)];
       }
       const fileIds = current.request.fileIds ?? [];
       const savedIds = new Set(fileIds);
@@ -1654,6 +1674,7 @@ export class BotController implements Bot {
         clearPendingPrompt(state.pending);
         state.pending.awaitingTask = true;
       }
+      this.hideFiles(state, (state.queue ?? []).flatMap(task => Object.values(task.savedAttachments ?? {})));
       delete state.queue;
       delete state.clearQueueToken;
       if (state.request && (state.request.phase === "unknown" || !this.controllers.has(dialogueKey(address)))) {
@@ -1893,7 +1914,7 @@ export class BotController implements Bot {
           const state = this.deps.store.findDialogue(address);
           if (!state) continue;
           for (const task of state.queue ?? []) {
-            if (task.steer === "waiting" || task.steer === "sending") {
+            if (isSteerPending(task)) {
               task.steer = task.steer === "sending" ? "unknown" : "separate";
               task.noticePending = true;
               this.deps.store.put(state);

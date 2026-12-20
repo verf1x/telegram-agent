@@ -4,6 +4,7 @@ import {crc32} from 'node:zlib';
 import {existsSync,readFileSync,unlinkSync,writeFileSync} from 'node:fs';
 const memory=process.env.CODEX_HOME+'/fake-memory';
 const catalogError=process.env.CODEX_HOME+'/fake-catalog-error';
+let steerTurn='turn-1';
 let toolTurn,threadParams,threadMethod,fileScenario,modelInstructions;
 const instructions=process.env.CODEX_HOME+'/fake-instructions';
 const stoppedMemory=process.env.CODEX_HOME+'/fake-stopped-memory';
@@ -60,8 +61,9 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
    send({method:'item/started',params:{threadId:'native-thread',turnId:'turn-1',item:{type:'webSearch',id:'steering'}}});
    return;
   }
-  send({id:x.id,result:{turnId:mode==='mismatch'?'other':'turn-1'}});
-  send({method:'turn/completed',params:{threadId:'native-thread',turn:{id:'turn-1',status:'completed',items:[
+  if(mode==='ended')send({id:x.id,error:{code:-32602,message:'No active turn: PRIVATE'}});
+  else send({id:x.id,result:{turnId:mode==='mismatch'?'other':steerTurn}});
+  send({method:'turn/completed',params:{threadId:'native-thread',turn:{id:steerTurn,status:'completed',items:[
     {id:'a',type:'agentMessage',phase:'final_answer',text:JSON.stringify(x.params)}
   ]}}});
  }
@@ -70,6 +72,11 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
    send({id:x.id,error:{code:-32603,message:'PRIVATE'}});return;
   }
   const text=x.params.input[0].text;
+  if(text==='next-steer'){
+   steerTurn='turn-2';
+   send({id:x.id,result:{turn:{id:steerTurn}}});
+   return;
+  }
   if(text==='stream:stop' || text==='stream:stop-legacy'){
    writeFileSync(stoppedMemory,readFileSync(memory));
    writeFileSync(memory,'interrupted output');

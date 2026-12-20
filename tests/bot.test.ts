@@ -3143,7 +3143,7 @@ for(const mode of ["restart","stop","disconnect"])test("steer never auto-replays
   assert.deepEqual(f.requests.map(r=>r.text),["C"]);
 });
 
-for (const mode of ["photo", "stop", "restart", "mismatch"]) {
+for (const mode of ["photo", "stop", "restart", "mismatch", "ended", "switch"]) {
   test("Telegram steer through app-server fixture: "+mode, {timeout:8000}, async t=>{
     const f=fixture(t,openLocalStore);
     const {CodexEngine}=await import("../src/codex/engine.ts");
@@ -3155,11 +3155,29 @@ for (const mode of ["photo", "stop", "restart", "mismatch"]) {
     f.telegram.sendDraft=async (_,id)=>{draft.resolve(id);};
     f.telegram.downloadFile=async()=>Buffer.from("ffd8ff","hex");
     const run=f.engine.run;
-    f.engine.run=r=>r.text==="inspect-steer" ? engine.run({...r,onProgress:event=>{
+    const next=Promise.withResolvers<void>();
+    f.engine.run=r=>["inspect-steer","next-steer"].includes(r.text) ? engine.run({...r,onTurn:steer=>{
+      r.onTurn?.(steer);
+      if(r.text==="next-steer")next.resolve();
+    },onProgress:event=>{
       if(event.kind==="stage" && event.stage==="searching")received.resolve();
     }}) : run(r);
     try {
       await f.bot.handleUpdate(f.update(2,"inspect-steer"));
+      if(mode==="switch"){
+        await f.bot.handleUpdate(f.update(2,"next-steer"));
+        const launched=queueButton(f,"Уточнить текущее");
+        await f.bot.handleUpdate(f.update(2,"still waiting"));
+        const stale=queueButton(f,"Уточнить текущее");
+        const cancel=queueButton(f,"Отменить");
+        await f.bot.handleUpdate(f.update(2,"finish first"));
+        await f.bot.handleUpdate(repeatPress(f,queueButton(f,"Уточнить текущее")));
+        await next.promise;
+        await f.bot.handleUpdate(repeatPress(f,launched));
+        await f.bot.handleUpdate(repeatPress(f,stale));
+        assert.ok(queueButton(f,"Отправить отдельно"));
+        await f.bot.handleUpdate(repeatPress(f,cancel));
+      }
       const update=f.update(2,mode);
       if(mode==="photo"){
         delete update.message!.text;
@@ -3180,7 +3198,16 @@ for (const mode of ["photo", "stop", "restart", "mismatch"]) {
       await f.bot.drain();
       const state=f.store.get(2,10);
       assert.deepEqual(f.requests,[]);
-      if(mode==="photo"){
+      if(mode==="switch"){
+        assert.equal(state.queue,undefined);
+        const params=JSON.parse(state.lastResponse!);
+        assert.equal(params.expectedTurnId,"turn-2");
+        assert.equal(params.input[0].text,"switch");
+      }else if(mode==="ended"){
+        assert.equal(state.queue?.[0]?.steer,"separate");
+        assert.ok(queueButton(f,"Отправить отдельно"));
+        assert.ok(f.sent.every(m=>!m.text.includes("PRIVATE")));
+      }else if(mode==="photo"){
         assert.equal(state.queue,undefined);
         const params=JSON.parse(state.lastResponse!);
         assert.equal(params.input.at(-1).url,"data:image/jpeg;base64,/9j/");
@@ -3197,3 +3224,31 @@ for (const mode of ["photo", "stop", "restart", "mismatch"]) {
     }
   });
 }
+
+test("steer keeps a streamed document reserved when the answer precedes the RPC acknowledgement", async t=>{
+  const f=fixture(t,openLocalStore);
+  f.writeConfig(f.configText("2","TELEGRAM_LOCAL_URL=http://127.0.0.1:8081\nTELEGRAM_FILES_DIR=/tmp/telegram"));
+  const downloads:string[]=[];
+  f.telegram.downloadStream=async function*(id){downloads.push(id);yield Buffer.from("note");};
+  const ack=Promise.withResolvers<"accepted">();
+  const sent=Promise.withResolvers<void>();
+  const run=f.engine.run;
+  f.engine.run=async r=>{
+    r.workspace?.();
+    r.onTurn?.(async()=>{sent.resolve();return ack.promise;});
+    await sent.promise;
+    return run(r);
+  };
+  await f.bot.handleUpdate(f.update(2,"A"));
+  await f.bot.handleUpdate(fileUpdate(f.update(2,""),"doc.txt","B"));
+  await f.bot.handleUpdate(repeatPress(f,queueButton(f,"Уточнить текущее")));
+  await sent.promise;
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(f.requests.map(r=>r.text),["A"]);
+  ack.resolve("accepted");
+  await f.bot.drain();
+  await f.reopen();
+  assert.deepEqual(downloads,["doc.txt"]);
+  assert.equal(f.store.get(2,10).queue,undefined);
+  assert.equal(f.store.get(2,10).history[0]?.materials?.[0]?.name,"doc.txt");
+});
