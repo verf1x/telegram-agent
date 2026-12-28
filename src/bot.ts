@@ -96,6 +96,7 @@ export function createBot(deps: Dependencies): BotController {
 }
 export class BotController implements Bot {
   private readonly deps: Dependencies;
+  private readonly stylePrompts = new Map<number, {key: string; expires: number}>();
   private readonly slots = new Map<string, "starting" | "running">();
   private readonly jobs = new Map<string, Promise<void>>();
   private readonly controlJobs = new Set<Promise<void>>();
@@ -266,6 +267,37 @@ export class BotController implements Bot {
       if (address.topicId) this.editTask(address, message, update.update_id);
       else this.deps.store.accept(update.update_id);
       return;
+    }
+    const styleText = message.text?.trim() ?? "";
+    const style = /^\/style(?:@\w+)?(?:\s+([\s\S]*))?$/i.exec(styleText);
+    if (userId !== config.styleUserId) {
+      this.stylePrompts.delete(userId);
+      if (style) {
+        this.deps.store.accept(update.update_id);
+        return;
+      }
+    }
+    const pending = this.stylePrompts.get(userId);
+    if (style || (pending && pending.key === dialogueKey(address) && styleText)) {
+      this.stylePrompts.delete(userId);
+      const reply = (result: string) => this.control(() => this.safeText(address, result));
+      if (style && !style[1]) {
+        this.deps.store.accept(update.update_id);
+        this.stylePrompts.set(userId, {key: dialogueKey(address), expires: Date.now() + 300_000});
+        reply("В течение 5 минут пришлите сюда одним сообщением, как мне с вами общаться. Стиль изменится во всех ваших темах. /style reset — сбросить стиль. /cancel — отменить.");
+        return;
+      }
+      if (!style && styleText === "/cancel") {
+        this.deps.store.accept(update.update_id);
+        reply("Стиль не изменился.");
+        return;
+      }
+      if (style || (pending && pending.expires > Date.now() && !styleText.startsWith("/"))) {
+        const value = style?.[1] === "reset" ? "" : style?.[1] ?? styleText;
+        this.deps.store.acceptChatStyle(update.update_id, userId, value);
+        reply(value ? "Сохранил стиль для всех ваших тем." : "Вернул обычный стиль во всех ваших темах.");
+        return;
+      }
     }
     const broadcast = BROADCAST_COMMAND.exec(message.text ?? "");
     if (broadcast) {
@@ -1044,6 +1076,7 @@ export class BotController implements Bot {
         text: request.text,
         ...(attachments ? { attachments } : {}),
         ...selection,
+        chatStyle: this.deps.store.chatStyle(userId),
         ...(!previousTask && state.threadId ? {threadId: state.threadId} : {}),
         history: previousTask ? state.history.slice(0, previousTask.historyIndex) : state.history,
         ...(state.summary ? {summary: state.summary} : {}),
@@ -1469,6 +1502,7 @@ export class BotController implements Bot {
         await this.safeText(
           address,
           OPEN_TOPIC + " Создание и переименование доступны в интерфейсе Telegram. /delete — удалить текущую тему и данные после подтверждения; штатное удаление темы не гарантирует немедленную очистку данных бота. Отправьте текст для Codex или фото и файлы. Текст задания можно добавить в подписи или отправить отдельным сообщением после материалов. После ошибки или остановки задания с вложениями отправьте /retry. Если исход неизвестен, выберите «Повторить» или «Пропустить» в /status. Для получения документа попросите PDF, Word, Excel, презентацию или другой файл. Для создания изображения напишите, например, «Нарисуй кота-космонавта»; образцы присылайте в этот диалог. Действуют возможности модели и лимиты подписки. /new — сброс диалога и материалов; /text — последний ответ текстом; /status — состояние." +
+            (id === config.styleUserId ? " /style — задать стиль общения во всех ваших темах. /style reset — вернуть обычный стиль." : "") +
             " /model — уровень рассуждения." +
             (id === config.ownerId
               ? " Владелец также может выбрать модель через /model. /users — список доступа; /broadcast <текст> — объявление одобренным пользователям."

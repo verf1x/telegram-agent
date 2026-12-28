@@ -701,3 +701,21 @@ test("RPC activity renews the silence deadline and a stalled turn is cancelled",
   assert.equal((await engine.run({...base,text:"long-turn"})).text,"done");
   await assert.rejects(engine.run({...base,text:"silent"}),/cancelled/);
 });
+
+test('personal style starts and rolls back in the same native thread',async()=>{
+ const runtimeDir=await mkdtemp(join(tmpdir(),'verfix-style-'));
+ const engine=new CodexEngine({runtimeDir,codexCommand:resolve('tests/fixtures/codex.mjs')});
+ const base={userId:1,topicId:7,text:'native-image:policy',model:'gpt-6.1-sol',effort:'medium',signal:new AbortController().signal,onThread:()=>{}};
+ try {
+  const style=(await readFile(resolve("prompts/tsundere.txt"),"utf8")).trim();
+  const first=await engine.run({...base,chatStyle:style});
+  const start=JSON.parse(first.text);
+  assert.ok(start.turnParams.input.at(-1).text.includes(JSON.stringify(style)));
+  assert.ok(!start.modelInstructions.includes(style));
+  const resumed=await engine.run({...base,threadId:first.threadId});
+  assert.equal(first.threadId,resumed.threadId);
+  assert.match(JSON.parse(resumed.text).modelInstructions,/указания по стилю чата отменены/);
+  const again=await engine.run({...base,threadId:first.threadId,chatStyle:"Коротко"});
+  assert.match(JSON.parse(again.text).turnParams.input.at(-1).text,/Коротко/);
+ }finally{await engine.close();await rm(runtimeDir,{recursive:true,force:true});}
+});
