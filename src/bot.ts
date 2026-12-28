@@ -96,7 +96,7 @@ export function createBot(deps: Dependencies): BotController {
 }
 export class BotController implements Bot {
   private readonly deps: Dependencies;
-  private readonly slots = new Set<string>();
+  private readonly slots = new Map<string, "starting" | "running">();
   private readonly jobs = new Map<string, Promise<void>>();
   private readonly controlJobs = new Set<Promise<void>>();
   private readonly controlAbort = new AbortController();
@@ -684,7 +684,10 @@ export class BotController implements Bot {
     this.full = host.disk === 0;
     if (host.disk < GiB) this.warnOwner();
     else if (host.disk >= 2 * GiB && Date.now() >= this.warnAgainAfter) this.warned = false;
-    if (canStart(host, this.busyCount())) { this.reclaimed = false; return false; }
+    // Once Codex starts a turn, the host already accounts for its container.
+    let starting = 0;
+    for (const phase of this.slots.values()) if (phase === "starting") starting++;
+    if (canStart(host, starting)) { this.reclaimed = false; return false; }
     if (this.deps.engine.releaseIdle && !this.reclaimed) {
       this.releasing = true;
       this.reclaimed = true;
@@ -748,7 +751,7 @@ export class BotController implements Bot {
       this.control(() => this.safeText(state, (this.full ? NO_SPACE + " " : "") + "Задание ждёт в очереди."));
       return;
     }
-    this.slots.add(dialogueKey(state));
+    this.slots.set(dialogueKey(state), "starting");
     this.launch(state, () => this.process(state, config));
   }
   private armRepeat(state: DialogueState): void {
@@ -1032,6 +1035,8 @@ export class BotController implements Bot {
         onTurn: steer => {
           this.ensureActive(address, request.id, controller.signal);
           this.turns.set(request.id, {steer, files:[...files], config, pending:new Set()});
+          this.slots.set(key, "running");
+          this.resume();
           this.sendWaiting(address, request.id);
         },
         userId,
@@ -1908,7 +1913,7 @@ export class BotController implements Bot {
         const snapshot = this.deps.config.snapshot();
         if (!snapshot.valid) continue;
         if (this.atCapacity(snapshot.config)) return Math.min(next, now + 1000);
-        this.slots.add(key);
+        this.slots.set(key, "starting");
       }
       const failed = (error: unknown) => {
         if (error instanceof StoredDialogueError) { retries.delete(key); return; }

@@ -3512,3 +3512,59 @@ test("ENOSPC while saving a generated image explains the failure to its topic",a
   assert.ok(f.sent.some(m=>m.chatId===2 && m.options?.message_thread_id===10 && /нет места/.test(m.text)));
   assert.equal(f.sent.filter(m=>m.chatId===1 && /диск/.test(m.text)).length,1);
 });
+
+test("independent dialogues start while another container already uses its memory", async t => {
+  const f = fixture(t);
+  const hold = Promise.withResolvers<void>();
+  f.engine.run = async r => {
+    f.requests.push(r);
+    r.onTurn?.(async () => "accepted");
+    if (r.text === "long") await hold.promise;
+    return {text: r.text, threadId: "thread-" + r.topicId, images: []};
+  };
+  f.host.memory = 2.5 * 1024**3;
+  await f.bot.handleUpdate(f.update(2, "long"));
+  await new Promise(resolve => setImmediate(resolve));
+  f.host.memory -= 1024**3;
+  const other = f.update(2, "other topic");
+  other.message!.message_thread_id = 11;
+  try {
+    await f.bot.handleUpdate(other);
+    await f.bot.handleUpdate(f.update(1, "other user"));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(f.requests.map(r => r.text), ["long", "other topic", "other user"]);
+    assert.ok(!f.sent.some(m => m.text.includes("Место в очереди")));
+  } finally {
+    hold.resolve();
+    await f.bot.drain();
+  }
+});
+
+test("a waiting topic resumes when startup releases the memory reservation", async t => {
+  const f = fixture(t);
+  f.host.memory = 1.5 * 1024**3;
+  const ready = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  f.engine.run = async r => {
+    f.requests.push(r);
+    if (r.text === "long") {
+      await ready.promise;
+      r.onTurn?.(async () => "accepted");
+      await finish.promise;
+    }
+    return {text: r.text, threadId: "thread-" + r.userId, images: []};
+  };
+  try {
+    await f.bot.handleUpdate(f.update(2, "long"));
+    await f.bot.handleUpdate(f.update(1, "short"));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(f.requests.map(r => r.text), ["long"]);
+    ready.resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(f.sent.some(m => m.chatId === 1 && m.text === "short"));
+  } finally {
+    ready.resolve();
+    finish.resolve();
+    await f.bot.drain();
+  }
+});

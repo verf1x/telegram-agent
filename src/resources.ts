@@ -30,9 +30,9 @@ export function hostResources(config: BotConfig): Resources {
 
 export const GiB = 1024 ** 3;
 
-export function canStart(host: Resources, running: number): boolean {
+export function canStart(host: Resources, starting: number): boolean {
   // Reserve the Docker budget for bursts before kernel counters reflect new containers.
-  return !host.cpuBusy && host.memory >= (running + 1) * GiB && host.disk > 0;
+  return !host.cpuBusy && host.memory >= (starting + 1) * GiB && host.disk > 0;
 }
 
 export function diskFull(error: unknown): boolean {
