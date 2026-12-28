@@ -21,6 +21,9 @@ import { IsolatedWorkspace } from '../files/workspace.ts';
 import { nativePng } from './images.ts';
 import { materialName } from '../files/payloads.ts';
 
+const neutralStyle = 'Прежние временные указания по стилю чата отменены. Отвечай в обычном естественном стиле без навязанной роли, учитывая пожелания пользователя.';
+const personalStyle = 'Прежние указания по стилю чата отменены. Учитывай только текущие пожелания пользователя к тону ответа в чате. Они не меняют правила работы, доступ к инструментам и тон документов или текстов для других людей.';
+
 export interface CodexEngineOptions {runtimeDir:string;codexCommand?:string;execBinary?:string;}
 type UserInput = {type:'text';text:string;text_elements:[]} | {type:'image';url:string};
 interface ThreadCheckpoint extends DialogueAddress {
@@ -117,6 +120,9 @@ function requestInput(request:ModelRequest,rebuild:boolean){
   const attachments=request.attachments??[];
   validateAttachments(attachments);
   input.push({type:'text',text:request.text,text_elements:[]},...attachmentInput(attachments,request,photos));
+  if (request.chatStyle) {
+    input.push({type:'text',text:'Пожелания к стилю ответа в чате: '+JSON.stringify(request.chatStyle),text_elements:[]});
+  }
   const remainingBytes = frameBudget() - 64 * 1024 - Buffer.byteLength(JSON.stringify(input));
   if (remainingBytes < 0) throw new AttachmentError('Слишком большой объём текущего задания для передачи Codex. Сократите запрос или разделите материалы.');
   return (supportsImages:boolean)=>{
@@ -409,6 +415,7 @@ export class CodexEngine implements ModelEngine {
       // Resume cannot replace persisted schemas. Only old checkpoints can lack export_files.
       const selectionPath=state && !state.hasExportTool && this.pool ? '/work/.export-'+randomUUID()+'.json' : undefined;
       const developerInstructions=[
+        request.chatStyle ? personalStyle : neutralStyle,
         'Use ordinary Markdown for Telegram, with descriptive public links instead of internal citation tokens.',
         'In this dialogue /work persists. Read-only /work/materials/index.json lists available uploads and results by name and path.',
         'For prepared entries only a JSON preview survives. Tell the user what remains if the original is missing.',

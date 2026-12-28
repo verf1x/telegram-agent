@@ -3568,3 +3568,50 @@ test("a waiting topic resumes when startup releases the memory reservation", asy
     await f.bot.drain();
   }
 });
+
+test("personal style applies across topics without resetting threads or model choices", async t => {
+  const f = fixture(t);
+  f.writeConfig(f.configText("2,3", "STYLE_USER_ID=2\n"));
+  const send = async (id:number, text:string, topic=10) => {
+    const update=f.update(id,text);
+    if (topic) update.message!.message_thread_id=topic;
+    else delete update.message!.message_thread_id;
+    await f.bot.handleUpdate(update);
+    await f.bot.drain();
+  };
+  for (const id of [1,3]) {
+    await send(id,"/help");
+    assert.doesNotMatch(f.sent.at(-1)!.text,/\/style/);
+    const count=f.sent.length;
+    await send(id,"/style");
+    await send(id,"/style@bot Кратко",0);
+    await send(id,"/style reset");
+    assert.equal(f.sent.length,count);
+  }
+  await send(2,"/help");
+  assert.match(f.sent.at(-1)!.text,/\/style reset/);
+  await send(2,"/style");
+  await send(2,"other topic",11);
+  await send(2,"Кратко.\nНа ты.");
+  await f.reopen();
+  await send(2,"during");
+  await send(1,"/tsundere on");
+  await send(1,"owner");
+  await send(2,"/style Подробно",0);
+  await send(2,"new topic",12);
+  await send(2,"/style");
+  await send(2,"/cancel");
+  await send(2,"same");
+  await send(2,"/style reset",0);
+  await f.reopen();
+  await send(2,"after");
+  assert.deepEqual(f.requests.map(r=>[r.text,r.chatStyle]),[
+    ["other topic",""],["during","Кратко.\nНа ты."],["owner",""],
+    ["new topic","Подробно"],["same","Подробно"],["after",""],
+  ]);
+  for(const r of [f.requests[4],f.requests[5]]) {
+    assert.equal(r.threadId,"thread-2");
+    assert.equal(r.model,"gpt-6.2-sol");
+    assert.equal(r.effort,"high");
+  }
+});

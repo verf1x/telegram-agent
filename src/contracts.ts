@@ -203,6 +203,7 @@ export type SteerInput = Pick<ModelRequest, "text" | "attachments" | "files" | "
 export type Steer = (input: SteerInput) => Promise<"accepted" | "unavailable" | "unknown">;
 
 export interface ModelRequest extends ModelSelection {
+  chatStyle?: string;
   onTurn?: (steer: Steer) => void;
   requestId?: string;
   userId: UserId;
@@ -255,6 +256,7 @@ export interface ModelEngine {
 }
 
 export interface BotConfig {
+  styleUserId?: UserId;
   localTelegram?: import("./telegram/local.ts").LocalTelegram;
   botToken: string;
   ownerId: UserId;

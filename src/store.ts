@@ -437,6 +437,22 @@ export class SqliteStore {
       console.error("Не удалось завершить очистку после ошибки записи. Бот повторит её при запуске.");
     }
   }
+  chatStyle(userId: number): string {
+    const row = this.db.prepare("SELECT value FROM metadata WHERE key=?")
+      .get(`chat_style:${userId}`) as {value: string} | undefined;
+    return row?.value ?? "";
+  }
+
+  acceptChatStyle(updateId: number, userId: number, text: string): void {
+    this.acceptUpdate(updateId, () => {
+      const key = `chat_style:${userId}`;
+      if (text) {
+        this.db.prepare("INSERT INTO metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+          .run(key, text);
+      } else this.db.prepare("DELETE FROM metadata WHERE key=?").run(key);
+    });
+  }
+
   get offset(): number { return this.acceptedOffset; }
   nextDraftId(): number {
     const row = this.db.prepare(`INSERT INTO metadata (key, value) VALUES ('draft_id', '1')
