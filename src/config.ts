@@ -70,6 +70,7 @@ export class FileConfigSource implements ConfigSource {
         return Number(x);
       });
     const config: BotConfig = {
+      ...(env.ASTRA_USER_ID !== undefined ? {astraUserId: positive("ASTRA_USER_ID")} : {}),
       ...(env.STYLE_USER_ID !== undefined ? {styleUserId: positive("STYLE_USER_ID")} : {}),
       ...(env.TELEGRAM_LOCAL_URL !== undefined || env.TELEGRAM_FILES_DIR !== undefined
         ? {localTelegram: localTelegram(env.TELEGRAM_LOCAL_URL ?? "",env.TELEGRAM_FILES_DIR ?? "")} : {}),
