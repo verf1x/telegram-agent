@@ -1703,7 +1703,8 @@ test('pending files, albums and fresh model defaults are scoped to topics',async
   await f.bot.handleUpdate(file);await f.bot.drain();
   const state=f.store.get(1,11);state.selection={model:'chosen-model',effort:'high'};f.store.put(state);
   await f.bot.handleUpdate(topic('study',12));await f.bot.drain();
-  assert.equal(f.requests.at(-1).model,'gpt-6.2-sol');
+  assert.equal(f.requests.at(-1).model,'gpt-6.3-astra');
+  assert.equal(f.requests.at(-1).effort,'low');
   assert.equal(f.requests.at(-1).attachments,undefined);
   await f.bot.handleUpdate(topic('work',11));await f.bot.drain();
   assert.equal(f.requests.at(-1).model,'chosen-model');
