@@ -3,6 +3,8 @@ import readline from 'node:readline';
 import {crc32} from 'node:zlib';
 import {existsSync,readFileSync,unlinkSync,writeFileSync} from 'node:fs';
 const memory=process.env.CODEX_HOME+'/fake-memory';
+const authPath=process.env.CODEX_HOME+'/auth.json';
+const currentAuth=existsSync(authPath)&&JSON.parse(readFileSync(authPath,'utf8')).tokens.access_token==='fresh';
 const catalogError=process.env.CODEX_HOME+'/fake-catalog-error';
 let steerTurn='turn-1';
 let toolTurn,threadParams,threadMethod,fileScenario,modelInstructions;
@@ -23,7 +25,9 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
  else if(x.method==='model/list'&&existsSync(catalogError)){
   unlinkSync(catalogError);send({id:x.id,error:{code:-32603,message:'PRIVATE'}});
  }
- else if(x.method==='model/list')send({id:x.id,result:{data:[{model:'gpt-6.2-sol',displayName:'GPT-6.2-Sol',supportedReasoningEfforts:[{reasoningEffort:'low'},{reasoningEffort:'medium'}],defaultReasoningEffort:'low',inputModalities:['text','image']},{model:'gpt-6.1-sol',displayName:'Sol',supportedReasoningEfforts:[{reasoningEffort:'medium'}],defaultReasoningEffort:'low',inputModalities:['text','image']},{model:'text-only',displayName:'Text Only',supportedReasoningEfforts:[{reasoningEffort:'medium'}],defaultReasoningEffort:'medium',inputModalities:['text']}],nextCursor:null}});
+ else if(x.method==='model/list')send({id:x.id,result:{data:[
+  ...(currentAuth?[{model:'gpt-6.3-astra',displayName:'Astra',supportedReasoningEfforts:[{reasoningEffort:'medium'}],defaultReasoningEffort:'medium',inputModalities:['text']}]:[]),
+  {model:'gpt-6.2-sol',displayName:'GPT-6.2-Sol',supportedReasoningEfforts:[{reasoningEffort:'low'},{reasoningEffort:'medium'}],defaultReasoningEffort:'low',inputModalities:['text','image']},{model:'gpt-6.1-sol',displayName:'Sol',supportedReasoningEfforts:[{reasoningEffort:'medium'}],defaultReasoningEffort:'low',inputModalities:['text','image']},{model:'text-only',displayName:'Text Only',supportedReasoningEfforts:[{reasoningEffort:'medium'}],defaultReasoningEffort:'medium',inputModalities:['text']}],nextCursor:null}});
  else if(x.method==='account/read')send({id:x.id,result:{account:{type:'chatgpt'}}});
  else if(x.method==='thread/start'||x.method==='thread/resume'){
   const reject=process.env.CODEX_HOME+'/reject-resume';
