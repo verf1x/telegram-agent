@@ -193,6 +193,31 @@ function finalAgentText(item: {type?: string; phase?: string | null; text?: stri
   if (item?.type === 'agentMessage' && (item.phase === null || item.phase === 'final_answer')) return item.text;
 }
 
+async function syncChatGptAuth(home:string) {
+  const path=join(home,'auth.json');
+  const source=await readFile(join(homedir(),'.codex','auth.json'),'utf8')
+    .then(text=>JSON.parse(text)).catch(()=>undefined);
+  if(source?.auth_mode!=='chatgpt'||!source.tokens?.access_token)return;
+
+  const existing=await readFile(path,'utf8').catch(error=>{
+    if(error.code!=='ENOENT')throw error;
+  });
+  if(existing){
+    const current=JSON.parse(existing);
+    // App-server can also refresh its own copy. Never roll it back or switch accounts.
+    if(current.auth_mode!=='chatgpt'||!source.tokens.account_id||
+       current.tokens?.account_id!==source.tokens.account_id||
+       !(Date.parse(source.last_refresh)>Date.parse(current.last_refresh)))return;
+  }
+  const tokens=Object.fromEntries(['id_token','access_token','refresh_token','account_id']
+    .filter(key=>typeof source.tokens[key]==='string').map(key=>[key,source.tokens[key]]));
+  const temp=join(home,`.auth-${randomUUID()}`);
+  try{
+    await writeFile(temp,JSON.stringify({auth_mode:'chatgpt',tokens,last_refresh:source.last_refresh}),{mode:0o600,flag:'wx'});
+    await rename(temp,path);
+  }finally{await rm(temp,{force:true});}
+}
+
 export class CodexEngine implements ModelEngine {
   private pool:ActiveWorkspaces|undefined;
   async releaseIdle(){await this.pool?.pressure();}
@@ -224,13 +249,7 @@ export class CodexEngine implements ModelEngine {
     const home=join(dir,'home'),cwd=join(dir,'empty');
     await mkdir(home,{recursive:true,mode:0o700});await mkdir(cwd,{recursive:true,mode:0o700});
     await chmod(dir,0o700);
-    try{await readFile(join(home,'auth.json'));}catch{try{
-      const source=JSON.parse(await readFile(join(homedir(),'.codex','auth.json'),'utf8'));
-      if(source.auth_mode==='chatgpt'&&source.tokens){
-        const tokens=Object.fromEntries(['id_token','access_token','refresh_token','account_id'].filter(key=>typeof source.tokens[key]==='string').map(key=>[key,source.tokens[key]]));
-        await writeFile(join(home,'auth.json'),JSON.stringify({auth_mode:'chatgpt',tokens,last_refresh:source.last_refresh}),{mode:0o600});
-      }
-    }catch{/* account/read reports missing authentication */}}
+    await syncChatGptAuth(home);
     // The host keeps minimal grants. Only a remote turn enables the terminal
     // and image viewer, after registering its dedicated execution environment.
     await writeFile(join(home,'config.toml'),`approval_policy = "never"\ndefault_permissions = "bot"\nweb_search = "${textOnly?'disabled':'live'}"\n[features]\ndeferred_executor = true\nshell_tool = ${remote}\nview_image = ${remote}\napps = false\nplugins = false\nhooks = false\ncomputer_use = false\nin_app_browser = false\nimage_generation = ${!textOnly}\nomit_app_server_notification_media = false\nmulti_agent = false\nmemories = false\ncode_mode = false\ncode_mode_host = true\nbrowser_use = false\nbrowser_use_external = false\nbrowser_use_full_cdp_access = false\nrequest_permissions_tool = false\nskill_search = false\nskill_mcp_dependency_install = false\nskip_host_skill_discovery = true\nshell_snapshot = false\ngoals = false\nsleep_tool = false\n[agents]\nenabled = false\n[permissions.bot.filesystem]\n":minimal" = "read"\n${JSON.stringify(cwd)} = "read"\n[permissions.bot.network]\nenabled = false\n`,{mode:0o600});

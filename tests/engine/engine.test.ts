@@ -719,3 +719,26 @@ test('personal style starts and rolls back in the same native thread',async()=>{
   assert.match(JSON.parse(again.text).turnParams.input.at(-1).text,/Коротко/);
  }finally{await engine.close();await rm(runtimeDir,{recursive:true,force:true});}
 });
+
+test('catalog and resumed dialogue pick up newer ChatGPT credentials for the same account',async t=>{
+ const runtimeDir=await mkdtemp(join(tmpdir(),'verfix-engine-test-'));
+ const engine=new CodexEngine({runtimeDir,codexCommand:resolve('tests/fixtures/codex.mjs')});
+ const home=join(profile,'.codex');
+ await mkdir(home,{recursive:true});
+ t.after(async()=>{await engine.close();await rm(runtimeDir,{recursive:true,force:true});await rm(home,{recursive:true,force:true});});
+ const login=(account_id:string,access_token:string,last_refresh:string)=>writeFile(join(home,'auth.json'),
+  JSON.stringify({auth_mode:'chatgpt',tokens:{account_id,access_token},last_refresh,OPENAI_API_KEY:'ignored'}));
+ const hasAstra=async()=> (await engine.listModels()).some(m=>m.id==='gpt-6.3-astra');
+ await login('owner','old','2026-11-18T00:00:00Z');
+ assert.equal(await hasAstra(),false);
+ const base={userId:1,model:'gpt-6.2-sol',effort:'medium',signal:AbortSignal.timeout(10000),onThread:()=>{}};
+ const first=await engine.run({...base,text:'remember:ASTRA'});
+ await login('owner','fresh','2026-12-29T00:00:00Z');
+ assert.equal(await hasAstra(),true);
+ assert.equal((await engine.run({...base,threadId:first.threadId,model:'gpt-6.3-astra',text:'recall'})).text,'ASTRA');
+ assert.ok(!(await readFile(join(runtimeDir,'codex/catalog/home/auth.json'),'utf8')).includes('ignored'));
+ await login('owner','old','2026-11-18T00:00:00Z');
+ assert.equal(await hasAstra(),true);
+ await login('other','different','2026-12-30T00:00:00Z');
+ assert.equal(await hasAstra(),true);
+});
