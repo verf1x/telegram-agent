@@ -256,6 +256,7 @@ export interface ModelEngine {
 }
 
 export interface BotConfig {
+  astraUserId?: UserId;
   styleUserId?: UserId;
   localTelegram?: import("./telegram/local.ts").LocalTelegram;
   botToken: string;

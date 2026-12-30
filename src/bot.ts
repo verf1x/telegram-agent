@@ -66,6 +66,14 @@ interface Dependencies {
 const NO_SPACE = "На диске нет места. Прежние материалы сохранены.";
 const REPEAT_CALLBACK = "repeat:";
 const REASONING_LEVELS: readonly string[] = ["low", "medium", "high"];
+const ASTRA = "gpt-6.3-astra";
+function canChooseModel(id: number, config: BotConfig): boolean {
+  return id === config.ownerId || id === config.astraUserId;
+}
+function modelLevels(id: number, model: string, config: BotConfig): readonly string[] {
+  if (model === ASTRA) return canChooseModel(id, config) ? ["low", "medium"] : [];
+  return id === config.ownerId || model === config.defaultModel ? REASONING_LEVELS : [];
+}
 const RECOVERY_PROMPT = "Обработка прервалась. Неизвестно, завершил ли Codex задание. Повторить его или перейти к следующему?";
 const OPEN_TOPIC = "Откройте или создайте тему в личном чате и отправьте запрос в ней. Каждая тема хранит отдельный диалог.";
 const BUSY =
@@ -1503,9 +1511,9 @@ export class BotController implements Bot {
           address,
           OPEN_TOPIC + " Создание и переименование доступны в интерфейсе Telegram. /delete — удалить текущую тему и данные после подтверждения; штатное удаление темы не гарантирует немедленную очистку данных бота. Отправьте текст для Codex или фото и файлы. Текст задания можно добавить в подписи или отправить отдельным сообщением после материалов. После ошибки или остановки задания с вложениями отправьте /retry. Если исход неизвестен, выберите «Повторить» или «Пропустить» в /status. Для получения документа попросите PDF, Word, Excel, презентацию или другой файл. Для создания изображения напишите, например, «Нарисуй кота-космонавта»; образцы присылайте в этот диалог. Действуют возможности модели и лимиты подписки. /new — сброс диалога и материалов; /text — последний ответ текстом; /status — состояние." +
             (id === config.styleUserId ? " /style — задать стиль общения во всех ваших темах. /style reset — вернуть обычный стиль." : "") +
-            " /model — уровень рассуждения." +
+            (canChooseModel(id, config) ? " /model для выбора модели и уровня рассуждения." : " /model для выбора уровня рассуждения.") +
             (id === config.ownerId
-              ? " Владелец также может выбрать модель через /model. /users — список доступа; /broadcast <текст> — объявление одобренным пользователям."
+              ? " /users — список доступа; /broadcast <текст> — объявление одобренным пользователям."
               : ""),
         );
         break;
@@ -1671,8 +1679,8 @@ export class BotController implements Bot {
   }
   private modelSelection(state: DialogueState, config: BotConfig): ModelSelection {
     const choice = state.selection;
-    if (choice && REASONING_LEVELS.includes(choice.effort) &&
-        (state.userId === config.ownerId || choice.model === config.defaultModel)) return choice;
+    if (choice && modelLevels(state.userId, choice.model, config).includes(choice.effort)) return choice;
+    if (canChooseModel(state.userId, config)) return {model: ASTRA, effort: "low"};
     return {model: config.defaultModel, effort: config.defaultEffort};
   }
   private pickerIdle(address: DialogueAddress): boolean {
@@ -1700,8 +1708,8 @@ export class BotController implements Bot {
     this.bumpPicker(address);
     this.clearPicker(address);
   }
-  private sendEffortPicker(address: DialogueAddress, model: ModelInfo, current?: string): Promise<number> {
-    const efforts = REASONING_LEVELS.filter(effort => model.supportedEfforts.includes(effort));
+  private sendEffortPicker(address: DialogueAddress, model: ModelInfo, config: BotConfig, current?: string): Promise<number> {
+    const efforts = modelLevels(address.userId, model.id, config).filter(effort => model.supportedEfforts.includes(effort));
     if (!efforts.length) throw new ModelSelectionError("Для этой модели нет доступных уровней рассуждения.");
     return this.deps.telegram.sendText(address.userId,
       `Модель ${model.id}.${current ? ` Текущий уровень: ${current}.` : ""} Выберите уровень рассуждения.`, {
@@ -1718,14 +1726,14 @@ export class BotController implements Bot {
     const revision = this.pickerRevision.get(dialogueKey(address));
     try {
       const models = (await this.models()).filter(model =>
-        REASONING_LEVELS.some(effort => model.supportedEfforts.includes(effort)));
+        modelLevels(userId, model.id, config).some(effort => model.supportedEfforts.includes(effort)));
       if (revision !== this.pickerRevision.get(dialogueKey(address)) || !this.pickerIdle(address)) return;
       const selection = this.modelSelection(this.deps.store.get(address), config);
       this.clearPicker(address);
-      if (userId !== config.ownerId) {
+      if (!canChooseModel(userId, config)) {
         const model = models.find(item => item.id === config.defaultModel);
         if (!model) throw new ModelSelectionError("Модель GPT‑6.2 Sol сейчас недоступна в Codex.");
-        await this.sendEffortPicker(address, model, selection.effort);
+        await this.sendEffortPicker(address, model, config, selection.effort);
         return;
       }
       if (!models.length) throw new ModelSelectionError("Сейчас нет моделей с доступными уровнями рассуждения.");
@@ -1768,7 +1776,7 @@ export class BotController implements Bot {
       const token = /^pick:([a-f0-9]{16})$/.exec(data)?.[1],
         choice = token ? this.picker.get(token) : undefined;
       if (!choice || choice.key !== dialogueKey(address) ||
-          (address.userId !== config.ownerId && (!choice.effort || choice.model !== config.defaultModel)))
+          !modelLevels(address.userId, choice.model, config).length)
         throw new Error("Invalid selection");
       const models = await this.models(),
         model = models.find((m) => m.id === choice.model);
@@ -1776,9 +1784,10 @@ export class BotController implements Bot {
         throw new Error("Invalid selection");
       if (!choice.effort) {
         this.clearPicker(address);
-        await this.sendEffortPicker(address, model);
+        const current = this.modelSelection(this.deps.store.get(address), config);
+        await this.sendEffortPicker(address, model, config, current.model === model.id ? current.effort : undefined);
       } else {
-        if (!REASONING_LEVELS.includes(choice.effort) || !model.supportedEfforts.includes(choice.effort))
+        if (!modelLevels(address.userId, model.id, config).includes(choice.effort) || !model.supportedEfforts.includes(choice.effort))
           throw new Error("Invalid selection");
         const current = this.deps.store.get(address);
         current.selection = { model: model.id, effort: choice.effort };

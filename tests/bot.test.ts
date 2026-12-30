@@ -810,7 +810,7 @@ test("owner picker binds model identity when catalog order changes and survives 
   f.engine.listModels = async () => [a, b];
   await f.bot.handleUpdate(f.update(1, "/model"));
   await f.bot.drain();
-  assert.match(f.sent.at(-1)!.text, /gpt-6\.2-sol, рассуждение: high/);
+  assert.match(f.sent.at(-1)!.text, /gpt-6\.3-astra, рассуждение: low/);
   const modelData =
     f.sent.at(-1)!.options.reply_markup.inline_keyboard[0][0].callback_data;
   f.engine.listModels = async () => [b, a];
@@ -3614,4 +3614,46 @@ test("personal style applies across topics without resetting threads or model ch
     assert.equal(r.model,"gpt-6.2-sol");
     assert.equal(r.effort,"high");
   }
+});
+
+test("Astra is limited to the owner and one approved ID, with low and medium only", async t => {
+  const f = fixture(t);
+  f.writeConfig(f.configText("2,3", "ASTRA_USER_ID=2\nSTYLE_USER_ID=3\n"));
+  const astra = "gpt-6.3-astra";
+  f.engine.listModels = async () => [astra, "gpt-6.2-sol", "other"].map(id =>
+    ({id, supportedEfforts: ["low", "medium", "high", "ultra"]}));
+  const send = async (id: number, text: string) => {
+    await f.bot.handleUpdate(f.update(id, text));
+    await f.bot.drain();
+  };
+  const buttons = () => f.sent.at(-1)!.options.reply_markup.inline_keyboard.map(([b]: any) => b);
+  const click = async (id: number, label: string) => {
+    const data = buttons().find((b: any) => b.text === label).callback_data;
+    await f.bot.handleUpdate({update_id: f.update(id, "").update_id, callback_query: {
+      id: "pick", from: {id}, data,
+      message: {message_thread_id: 10, message_id: 1, date: 0, chat: {id, type: "private"}},
+    }});
+    await f.bot.drain();
+  };
+  for (const id of [1, 2]) {
+    await send(id, "default");
+    assert.equal(f.requests.at(-1).model, astra);
+    assert.equal(f.requests.at(-1).effort, "low");
+    await send(id, "/model");
+    assert.deepEqual(buttons().map((b: any) => b.text),
+      id === 1 ? [astra, "gpt-6.2-sol", "other"] : [astra, "gpt-6.2-sol"]);
+    await click(id, astra);
+    assert.deepEqual(buttons().map((b: any) => b.text), ["low", "medium"]);
+    await click(id, "medium");
+  }
+  await f.reopen();
+  await send(2, "resume");
+  assert.equal(f.requests.at(-1).model, astra);
+  assert.equal(f.requests.at(-1).effort, "medium");
+  await send(3, "/model");
+  assert.deepEqual(buttons().map((b: any) => b.text), ["low", "medium", "high"]);
+  f.writeConfig(f.configText("2,3"));
+  await send(2, "revoked");
+  assert.equal(f.requests.at(-1).model, "gpt-6.2-sol");
+  assert.equal(f.requests.at(-1).effort, "high");
 });
